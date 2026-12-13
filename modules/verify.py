@@ -201,7 +201,7 @@ def _slug(s: str) -> str:
 
 
 def _log(log_path: str, line: str):
-    with open(log_path, "a") as f:
+    with open(log_path, "a", encoding="utf-8") as f:
         f.write(f"[{datetime.now():%Y-%m-%d %H:%M:%S}] {line}\n")
 
 
@@ -266,7 +266,7 @@ def _run_open_redirect(urls, out, scope, target, log_path) -> tuple[list[str], s
             findings.append(f"[info] redirect (bukan canary): {u} -> {loc}")
     evidence = os.path.join(out, "open_redirect.txt")
     if findings:
-        with open(evidence, "w") as f:
+        with open(evidence, "w", encoding="utf-8") as f:
             f.write("\n".join(findings) + "\n")
     return findings, evidence
 
@@ -290,7 +290,7 @@ def _run_exposed_tool(urls, out, scope, target, log_path) -> tuple[list[str], st
             findings.append(f"[{status}] {tag}: {u}")
     evidence = os.path.join(out, "exposed_tool.txt")
     if findings:
-        with open(evidence, "w") as f:
+        with open(evidence, "w", encoding="utf-8") as f:
             f.write("\n".join(findings) + "\n")
     return findings, evidence
 
@@ -420,7 +420,7 @@ def run_verify(target: str, target_dir: str, scope=None):
         if verdict:
             section("tafsir AI")
             console.print(escape(verdict))
-            with open(os.path.join(out, "verify_analysis.md"), "w") as f:
+            with open(os.path.join(out, "verify_analysis.md"), "w", encoding="utf-8") as f:
                 f.write(f"# Verifikasi, {target}\n\n")
                 f.write(f"*{datetime.now():%Y-%m-%d %H:%M}, wajib verifikasi manual "
                         f"sebelum submit.*\n\n{verdict}\n")

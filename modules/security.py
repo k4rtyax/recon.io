@@ -7,6 +7,31 @@ from core.utils import info, warn, finding, sink_active, run as exec_cmd, write_
 from config import REQUIRED_SECURITY_HEADERS, DEFAULT_USER_AGENT, TIMEOUTS, TOOLS
 
 
+def _final_block(raw: str) -> list[str]:
+    """Pisahkan output 'curl -sI -L' per-hop pada baris kosong, kembalikan baris
+    header blok TERAKHIR. Header yang hanya muncul di hop redirect (mis. 301)
+    tidak boleh dihitung ada untuk halaman final."""
+    blocks: list[list[str]] = []
+    current: list[str] = []
+    for line in raw.splitlines():
+        if line.strip() == "":
+            if current:
+                blocks.append(current)
+                current = []
+        else:
+            current.append(line)
+    if current:
+        blocks.append(current)
+    return blocks[-1] if blocks else []
+
+
+def _has_cookie_flag(attrs: set[str], flag: str) -> bool:
+    """True jika flag ada sebagai TOKEN atribut cookie (persis atau 'flag=...').
+    Mencegah false-negative: nama/nilai cookie yang kebetulan memuat substring
+    'secure'/'httponly'/'samesite' tidak lagi dianggap membawa flag tersebut."""
+    return any(a == flag or a.startswith(flag + "=") for a in attrs)
+
+
 def run(target: str, target_dir: str):
     out = os.path.join(target_dir, "security")
     url = get_working_url(target)
@@ -18,7 +43,7 @@ def run(target: str, target_dir: str):
         timeout=t,
     )
 
-    with open(os.path.join(out, "all_headers.txt"), "w") as f:
+    with open(os.path.join(out, "all_headers.txt"), "w", encoding="utf-8") as f:
         f.write(stdout)
 
     if code != 0 or not stdout.strip():
@@ -26,15 +51,23 @@ def run(target: str, target_dir: str):
         write_lines(os.path.join(out, "missing_headers.txt"), [])
         return
 
+    # curl -L mencetak header SETIAP hop redirect; hanya respons final yang
+    # berlaku untuk halaman target, jadi analisis dibatasi ke blok terakhir.
+    final_lines = _final_block(stdout)
+
     header_names = {
         line.split(":")[0].strip().lower()
-        for line in stdout.splitlines() if ":" in line
+        for line in final_lines if ":" in line
     }
 
-    # ambil value CSP untuk cek apakah frame-ancestors sudah menggantikan X-Frame-Options
+    # ambil value CSP untuk cek apakah frame-ancestors sudah menggantikan X-Frame-Options.
+    # HANYA header yang menegakkan (enforcing); Content-Security-Policy-Report-Only
+    # tidak menegakkan apa pun, jadi tidak boleh dianggap meng-cover X-Frame-Options.
     csp_value = ""
-    for line in stdout.splitlines():
-        if line.lower().startswith("content-security-policy"):
+    for line in final_lines:
+        if ":" not in line:
+            continue
+        if line.split(":", 1)[0].strip().lower() == "content-security-policy":
             csp_value = line.split(":", 1)[-1].strip().lower()
 
     def _is_missing(hdr: str) -> bool:
@@ -59,20 +92,26 @@ def run(target: str, target_dir: str):
         else:
             status = "MISSING"
         analysis.append(f"{status:<10} {hdr}")
-    with open(os.path.join(out, "security_analysis.txt"), "w") as f:
+    with open(os.path.join(out, "security_analysis.txt"), "w", encoding="utf-8") as f:
         f.write("\n".join(analysis))
 
     # ── insecure cookies ─────────────────────────────────────────
+    # cookie dicek di SEMUA hop: cookie yang di-set pada redirect pun dihormati
+    # browser, jadi jangan sampai terlewat.
     insecure = []
     for line in stdout.splitlines():
-        if line.lower().startswith("set-cookie"):
-            cookie_lower = line.lower()
+        if line.lower().startswith("set-cookie") and ":" in line:
+            # pecah cookie jadi atribut (pisah ';') lalu uji TOKEN flag, bukan
+            # substring seluruh baris, agar nama cookie seperti "secure_session"
+            # tidak dikira membawa flag Secure. Segmen pertama (name=value)
+            # dibuang: cookie bernama "secure=abc" bukan flag Secure.
+            attrs = {a.strip().lower() for a in line.split(":", 1)[1].split(";")[1:]}
             flags_missing = []
-            if "httponly" not in cookie_lower:
+            if not _has_cookie_flag(attrs, "httponly"):
                 flags_missing.append("HttpOnly")
-            if "secure" not in cookie_lower:
+            if not _has_cookie_flag(attrs, "secure"):
                 flags_missing.append("Secure")
-            if "samesite" not in cookie_lower:
+            if not _has_cookie_flag(attrs, "samesite"):
                 flags_missing.append("SameSite")
             if flags_missing:
                 insecure.append(f"[missing: {', '.join(flags_missing)}] {line.strip()}")

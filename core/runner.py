@@ -14,7 +14,8 @@ from datetime import datetime
 
 from config import FASE_LIST, DEFAULT_OUTPUT_DIR
 from core.report import Report
-from core.utils import info, ok, warn, err, section, console, sink_active, cancelled, reset_cancel
+from core.utils import (info, ok, warn, err, section, console, sink_active, cancelled,
+                        reset_cancel, target_folder_name)
 from rich.progress import Progress, TextColumn, BarColumn, MofNCompleteColumn, TimeElapsedColumn
 from rich.table import Table
 
@@ -61,17 +62,31 @@ def _setup_dirs(target_dir: str, fases: list = None):
         os.makedirs(os.path.join(target_dir, d), exist_ok=True)
 
 
-def _get_waves(fases: list[str]) -> list[list[str]]:
+def _get_waves(fases: list[str], available: set[str]) -> tuple[list[list[str]], list[str]]:
+    # G2: fase dependen (js/params/api) butuh output 'urls'. Bila prasyaratnya
+    # tidak ikut terpilih, fase itu dilewati + diberi peringatan, daripada jalan
+    # tanpa input tanpa pemberitahuan. `available` = fase yang outputnya ada:
+    # pending + yang sudah selesai di run sebelumnya (--resume).
+    # Return (gelombang, fase yang dibuang).
+    runnable: list[str] = []
+    dropped:  list[str] = []
+    for f in fases:
+        dep = _HARD_DEPS.get(f)
+        if dep and dep not in available:
+            warn(f"fase '{f}' dilewati: butuh fase '{dep}' yang tidak ikut dipilih")
+            dropped.append(f)
+        else:
+            runnable.append(f)
     waves: list[list[str]] = []
-    if "subdomain" in fases:
+    if "subdomain" in runnable:
         waves.append(["subdomain"])
-    wave2 = [f for f in fases if f != "subdomain" and f not in _HARD_DEPS]
+    wave2 = [f for f in runnable if f != "subdomain" and f not in _HARD_DEPS]
     if wave2:
         waves.append(wave2)
-    wave3 = [f for f in fases if f in _HARD_DEPS]
+    wave3 = [f for f in runnable if f in _HARD_DEPS]
     if wave3:
         waves.append(wave3)
-    return waves
+    return waves, dropped
 
 
 _DONE_DIR = ".done"
@@ -83,14 +98,16 @@ def _marker(target_dir: str, fase: str) -> str:
 
 def _mark_done(target_dir: str, fase: str):
     os.makedirs(os.path.join(target_dir, _DONE_DIR), exist_ok=True)
-    with open(_marker(target_dir, fase), "w") as f:
+    with open(_marker(target_dir, fase), "w", encoding="utf-8") as f:
         f.write(datetime.now().isoformat(timespec="seconds") + "\n")
 
 
 def _resolve_target_dir(target: str, output_dir: str, resume: bool) -> str:
     """Folder run baru, atau run terakhir yang ada bila --resume."""
-    folder_name = target.replace("*.", "").replace("/", "_")
-    base = os.path.join(output_dir, folder_name)
+    # G-s2: sanitasi komponen folder lewat helper bersama (dipakai juga oleh
+    # core/diff.py dan core/ai.py supaya baseline & run masuk folder yang sama).
+    base = os.path.join(output_dir, target_folder_name(target))
+    date_tag = datetime.now().strftime("recon_%d_%m_%Y")
     if resume and os.path.isdir(base):
         runs = [
             d for d in os.listdir(base)
@@ -99,7 +116,19 @@ def _resolve_target_dir(target: str, output_dir: str, resume: bool) -> str:
         if runs:
             latest = max(runs, key=lambda d: os.path.getmtime(os.path.join(base, d)))
             return os.path.join(base, latest)
-    return os.path.join(base, datetime.now().strftime("recon_%d_%m_%Y"))
+    if resume:
+        # --resume tapi belum ada run sebelumnya: pakai folder tanggal hari ini.
+        return os.path.join(base, date_tag)
+    # G3: run baru non-resume. Jangan menimpa run lain di hari yang sama, supaya
+    # run kedua tidak mewarisi marker .done run pertama. Folder langsung di-klaim
+    # (dibuat) agar pemanggilan berikutnya mendeteksi tabrakan dan menambah akhiran.
+    candidate = os.path.join(base, date_tag)
+    n = 2
+    while os.path.isdir(candidate):
+        candidate = os.path.join(base, f"{date_tag}_{n}")
+        n += 1
+    os.makedirs(candidate, exist_ok=True)
+    return candidate
 
 
 def _notify(on_fase, fase: str, status: str):
@@ -117,6 +146,7 @@ def _run_fase(
     target: str,
     target_dir: str,
     on_fase=None,
+    scope=None,
 ) -> bool:
     mod = FASE_MAP[fase]
     if cancelled():
@@ -124,7 +154,12 @@ def _run_fase(
         return False
     _notify(on_fase, fase, "start")
     try:
-        mod.run(target, target_dir)
+        # D1: hanya fase subdomain yang memfilter host temuan lewat scope. Modul
+        # lain tetap dipanggil dengan tanda tangan run(target, target_dir).
+        if fase == "subdomain":
+            mod.run(target, target_dir, scope=scope)
+        else:
+            mod.run(target, target_dir)
         if cancelled():
             # tool-nya dimatikan di tengah jalan, hasilnya tidak lengkap:
             # jangan tandai selesai supaya --resume mengulang fase ini
@@ -193,6 +228,8 @@ def run_target(
     fases: list = None,
     resume: bool = False,
     on_fase=None,
+    *,
+    scope=None,
 ) -> str | None:
     """Jalankan semua fase untuk satu target.
 
@@ -200,6 +237,10 @@ def run_target(
     "fail", "stop" (dihentikan di tengah jalan) atau "skip" (sudah selesai saat
     --resume, atau tidak dijalankan karena recon dihentikan). Bisa dipanggil
     dari thread worker.
+
+    `scope` opsional (D1): bila diberikan, fase subdomain memfilter host temuan
+    lewat scope sebelum mem-probe/meresolusinya. Keyword-only dengan default None
+    supaya pemanggil lama (core/tui.py, core/ai.py) tetap kompatibel.
 
     Recon bisa dihentikan dari thread lain lewat core.utils.cancel_all().
 
@@ -227,16 +268,23 @@ def run_target(
         done_fases = [f for f in fases if os.path.exists(_marker(target_dir, f))]
         pending    = [f for f in fases if f not in done_fases]
 
-    report       = Report(target, target_dir)
-    waves        = _get_waves(pending)
-    total        = len(fases)
+    # prasyarat terpenuhi bila fasenya pending atau sudah selesai di run
+    # sebelumnya (marker .done), termasuk saat --resume tidak memilihnya lagi
+    available = set(fases)
+    if resume:
+        available |= {d for d in _HARD_DEPS.values() if os.path.exists(_marker(target_dir, d))}
+
+    report         = Report(target, target_dir)
+    waves, dropped = _get_waves(pending, available)
+    # fase yang dibuang tidak pernah jalan: keluarkan dari total progres
+    total          = len(fases) - len(dropped)
 
     section(f"target: {target}")
     info(f"output : {target_dir}")
     info(f"fase   : {', '.join(fases)}")
     if done_fases:
         info(f"resume : {len(done_fases)} fase sudah selesai, dilewati ({', '.join(done_fases)})")
-    for fase in done_fases:
+    for fase in done_fases + dropped:
         _notify(on_fase, fase, "skip")
 
     with Progress(
@@ -259,7 +307,7 @@ def run_target(
             if len(wave) == 1:
                 fase = wave[0]
                 progress.update(task_id, description=f"fase: {fase}")
-                if _run_fase(fase, target, target_dir, on_fase):
+                if _run_fase(fase, target, target_dir, on_fase, scope=scope):
                     done_fases.append(fase)
                 progress.advance(task_id)
             else:
@@ -267,7 +315,7 @@ def run_target(
                 progress.update(task_id, description=f"paralel ({len(wave)} fase)")
                 with ThreadPoolExecutor(max_workers=len(wave)) as executor:
                     future_to_fase = {
-                        executor.submit(_run_fase, f, target, target_dir, on_fase): f
+                        executor.submit(_run_fase, f, target, target_dir, on_fase, scope): f
                         for f in wave
                     }
                     for future in as_completed(future_to_fase):

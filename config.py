@@ -11,7 +11,7 @@ def _load_env(path=None):
         path = os.path.join(_RECON_DIR, ".env")
     if not os.path.exists(path):
         return
-    with open(path) as f:
+    with open(path, encoding="utf-8", errors="replace") as f:
         for line in f:
             line = line.strip()
             if not line or line.startswith("#"):
@@ -40,12 +40,20 @@ def _setup_path():
 
 _setup_path()
 
+
+def _env_int(name, default):
+    # Env var non-numerik tidak boleh membuat package gagal di-import.
+    try:
+        return int(os.environ.get(name, default))
+    except (TypeError, ValueError):
+        return int(default)
+
 DEFAULT_OUTPUT_DIR = os.environ.get(
     "RECON_OUTPUT_DIR",
     os.path.join(os.getcwd(), "results"),
 )
 
-DEFAULT_TIMEOUT = int(os.environ.get("RECON_TIMEOUT", "300"))
+DEFAULT_TIMEOUT = _env_int("RECON_TIMEOUT", "300")
 
 DEFAULT_USER_AGENT = os.environ.get(
     "RECON_USER_AGENT",
@@ -56,17 +64,17 @@ DEFAULT_USER_AGENT = os.environ.get(
 # ─── TIMEOUT PER FASE ──────────────────────────────────────────
 # Bisa di-override via env: RECON_TIMEOUT_SUBDOMAIN=600 dll.
 TIMEOUTS = {
-    "subdomain":   int(os.environ.get("RECON_TIMEOUT_SUBDOMAIN", "300")),
-    "dns":         int(os.environ.get("RECON_TIMEOUT_DNS", "60")),
-    "ports":       int(os.environ.get("RECON_TIMEOUT_PORTS", "300")),
-    "fingerprint": int(os.environ.get("RECON_TIMEOUT_FINGERPRINT", "120")),
-    "urls":        int(os.environ.get("RECON_TIMEOUT_URLS", "180")),
-    "js":          int(os.environ.get("RECON_TIMEOUT_JS", "300")),
-    "params":      int(os.environ.get("RECON_TIMEOUT_PARAMS", "300")),
-    "security":    int(os.environ.get("RECON_TIMEOUT_SECURITY", "360")),
-    "dirbrute":    int(os.environ.get("RECON_TIMEOUT_DIRBRUTE", "600")),
-    "api":         int(os.environ.get("RECON_TIMEOUT_API", "180")),
-    "buckets":     int(os.environ.get("RECON_TIMEOUT_BUCKETS", "240")),
+    "subdomain":   _env_int("RECON_TIMEOUT_SUBDOMAIN", "300"),
+    "dns":         _env_int("RECON_TIMEOUT_DNS", "60"),
+    "ports":       _env_int("RECON_TIMEOUT_PORTS", "300"),
+    "fingerprint": _env_int("RECON_TIMEOUT_FINGERPRINT", "120"),
+    "urls":        _env_int("RECON_TIMEOUT_URLS", "180"),
+    "js":          _env_int("RECON_TIMEOUT_JS", "300"),
+    "params":      _env_int("RECON_TIMEOUT_PARAMS", "300"),
+    "security":    _env_int("RECON_TIMEOUT_SECURITY", "360"),
+    "dirbrute":    _env_int("RECON_TIMEOUT_DIRBRUTE", "600"),
+    "api":         _env_int("RECON_TIMEOUT_API", "180"),
+    "buckets":     _env_int("RECON_TIMEOUT_BUCKETS", "240"),
 }
 
 # ─── TOOL PATHS ─────────────────────────────────────────────────
@@ -159,18 +167,23 @@ URL_CATEGORIES = {
 # bukan string generik. Meminimalkan false positive.
 SECRET_PATTERNS = [
     # ── API keys dengan value nyata (min 16 char, wajib dalam quotes) ──
-    r"api[_-]?key\s*[=:]\s*['\"][a-zA-Z0-9_\-]{16,}['\"]",
-    r"secret[_-]?key\s*[=:]\s*['\"][a-zA-Z0-9_\-]{16,}['\"]",
+    r"api[_-]?key['\"]?\s*[=:]\s*['\"][a-zA-Z0-9_\-]{16,}['\"]",
+    r"secret[_-]?key['\"]?\s*[=:]\s*['\"][a-zA-Z0-9_\-]{16,}['\"]",
     # ── Password/credential dengan value dalam quotes ──
-    r"(?:password|passwd|pwd)\s*[=:]\s*['\"][^'\"]{8,}['\"]",
+    r"(?:password|passwd|pwd)['\"]?\s*[=:]\s*['\"][^'\"]{8,}['\"]",
     # ── Cloud provider keys (format spesifik) ──
     r"AKIA[0-9A-Z]{16}",                                  # AWS Access Key ID
     r"(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9_]{36,}",        # GitHub tokens
-    r"sk-[a-zA-Z0-9]{20,}",                                # Stripe / OpenAI keys
+    # OpenAI/Anthropic (sk-..., sk-proj-..., sk-ant-...): tidak boleh diawali
+    # karakter kata (hindari "disk-"/"kiosk-") dan wajib ada segmen >=20 char
+    # tanpa '-' yang memuat huruf+digit, agar kebab-case biasa tidak cocok.
+    r"(?<![A-Za-z0-9_-])sk-(?:[A-Za-z0-9_]*-)*?(?=[A-Za-z_]*\d)(?=[0-9_]*[A-Za-z])[A-Za-z0-9_]{20,}[A-Za-z0-9_-]*",
     r"xox[baprs]-[a-zA-Z0-9\-]{10,}",                     # Slack tokens
     r"glpat-[A-Za-z0-9_\-]{20,}",                          # GitLab PAT
     # ── Private keys ──
-    r"-----BEGIN (?:RSA|EC|DSA|OPENSSH|PGP) PRIVATE KEY-----",
+    # isi base64 (boleh newline / "\n" literal) sampai END, atau sampai isi
+    # habis bila input terpotong (mis. report _read_head), agar tetap ter-redact
+    r"-----BEGIN [A-Z ]*PRIVATE KEY-----[A-Za-z0-9+/=\s\\]*(?:-----END [A-Z ]*PRIVATE KEY-----)?",
     # ── JWT tokens ──
     r"eyJ[a-zA-Z0-9_-]{10,}\.eyJ[a-zA-Z0-9_-]{10,}\.[a-zA-Z0-9_-]{10,}",
 ]

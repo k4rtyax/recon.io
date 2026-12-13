@@ -47,7 +47,7 @@ class Report:
         cors_findings = 0
         cors_file = f"{d}/security/cors_results.txt"
         if os.path.exists(cors_file):
-            with open(cors_file) as f:
+            with open(cors_file, encoding="utf-8", errors="replace") as f:
                 lines = [l for l in f.read().splitlines() if l.strip() and "no cors" not in l.lower()]
             cors_findings = len(lines)
         return {
@@ -345,7 +345,7 @@ TEMUAN PRIORITAS
     def save(self):
         summary_md, summary_txt = self._build_summary()
 
-        with open(self.md_path, "w") as f:
+        with open(self.md_path, "w", encoding="utf-8") as f:
             f.write(summary_md)
             for s in self._sections_md:
                 f.write(s)
@@ -355,7 +355,7 @@ TEMUAN PRIORITAS
                 f"*wajib verifikasi manual sebelum submit*\n"
             )
 
-        with open(self.txt_path, "w") as f:
+        with open(self.txt_path, "w", encoding="utf-8") as f:
             f.write(summary_txt)
             for s in self._sections_txt:
                 f.write(s)

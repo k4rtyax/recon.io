@@ -93,11 +93,23 @@ def _is_graphql(url: str, deadline: float) -> bool:
     if isinstance(payload_data, dict) and "__typename" in payload_data:
         return True
     errors = data.get("errors")
-    return (
+    has_error_envelope = (
         isinstance(errors, list)
         and bool(errors)
         and isinstance(errors[0], dict)
         and "message" in errors[0]
+    )
+    if not has_error_envelope:
+        return False
+    # Envelope {"errors":[{"message":...}]} saja ada di mana-mana (REST/ES/dll),
+    # jadi butuh sinyal KHAS GraphQL sebelum diklasifikasi: kunci "data" top-level
+    # (spec GraphQL selalu menyertakannya, walau null) atau field error khas
+    # GraphQL (locations / extensions). Tanpa itu, anggap bukan GraphQL.
+    if "data" in data:
+        return True
+    return any(
+        isinstance(e, dict) and ("locations" in e or "extensions" in e)
+        for e in errors
     )
 
 
@@ -221,7 +233,12 @@ def run(target: str, target_dir: str):
 
     # ── introspeksi & fingerprint engine ──────────────────────────
     gql_lines, fp_lines, raw = [], [], {}
-    for url in endpoints:
+    for i, url in enumerate(endpoints):
+        # hormati deadline fase & permintaan stop, seperti pool discovery;
+        # endpoint sisa tetap dicatat agar tidak hilang dari graphql_endpoints.txt
+        if time.monotonic() > deadline or cancelled():
+            gql_lines += [f"{u} [introspeksi: belum dicek]" for u in endpoints[i:]]
+            break
         enabled, data = _introspect(url)
         if enabled:
             raw[url] = data
@@ -234,7 +251,7 @@ def run(target: str, target_dir: str):
     write_lines(os.path.join(out, "graphql_endpoints.txt"), gql_lines)
     write_lines(os.path.join(out, "graphql_fingerprint.txt"), fp_lines)
     if raw:
-        with open(os.path.join(out, "graphql_introspection.json"), "w") as f:
+        with open(os.path.join(out, "graphql_introspection.json"), "w", encoding="utf-8") as f:
             json.dump(raw, f, indent=2)
 
     info(f"endpoint GraphQL: {len(endpoints)}")

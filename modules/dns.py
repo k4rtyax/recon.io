@@ -5,7 +5,36 @@ Menggunakan whois dan dig.
 
 import os
 from core.utils import info, warn, run as exec_cmd, tool_available, read_lines, write_lines
+from core.scope import _norm
 from config import TIMEOUTS, TOOLS
+
+# ── deteksi keberhasilan AXFR ────────────────────────────────────
+# Tipe record DNS penanda output zona (AXFR sukses selalu memuat SOA).
+_AXFR_RECORD_TYPES = {
+    "SOA", "NS", "A", "AAAA", "MX", "TXT", "CNAME", "PTR", "SRV", "CAA",
+    "DNSKEY", "DS", "NAPTR", "SPF",
+}
+
+
+def _axfr_has_records(stdout: str) -> bool:
+    """True hanya bila output dig benar-benar berisi record zona.
+
+    Sebelumnya sukses dinilai dari `"Transfer failed" not in stdout`, sehingga
+    error dig lain (communications error, connection timed out, REFUSED) ikut
+    ditulis ke zone_transfer.txt seolah AXFR berhasil. Di sini di-whitelist:
+    cari baris record (token class `IN` + tipe record), abaikan komentar `;`.
+    """
+    if not stdout:
+        return False
+    for line in stdout.splitlines():
+        s = line.strip()
+        if not s or s.startswith(";"):
+            continue
+        toks = s.split()
+        for i in range(len(toks) - 1):
+            if toks[i] == "IN" and toks[i + 1].upper() in _AXFR_RECORD_TYPES:
+                return True
+    return False
 
 
 def run(target: str, target_dir: str):
@@ -20,7 +49,7 @@ def run(target: str, target_dir: str):
     if tool_available(TOOLS["whois"]):
         code, stdout, _ = exec_cmd([TOOLS["whois"], target], timeout=t)
         if stdout:
-            with open(os.path.join(out, "whois.txt"), "w") as f:
+            with open(os.path.join(out, "whois.txt"), "w", encoding="utf-8") as f:
                 f.write(stdout)
         info("whois selesai")
     else:
@@ -33,7 +62,8 @@ def run(target: str, target_dir: str):
     clean_hosts = []
     if os.path.exists(alive_subdomains_file):
         for line in read_lines(alive_subdomains_file):
-            host = line.replace("http://", "").replace("https://", "").split("/")[0]
+            # _norm buang skema + path + port (mis. host:8443) agar dnsx bisa resolve
+            host = _norm(line)
             if host:
                 clean_hosts.append(host)
                 
@@ -64,7 +94,7 @@ def run(target: str, target_dir: str):
                 all_records.append(f"--- {rtype} ---")
                 all_records.append(stdout.strip())
 
-        with open(records_file, "w") as f:
+        with open(records_file, "w", encoding="utf-8") as f:
             f.write("\n".join(all_records))
 
         info("dig records selesai")
@@ -78,10 +108,10 @@ def run(target: str, target_dir: str):
     axfr_results = []
     for ns in ns_list:
         code, stdout, _ = exec_cmd([TOOLS["dig"], f"@{ns}", target, "AXFR"], timeout=t)
-        if stdout and "Transfer failed" not in stdout:
+        if _axfr_has_records(stdout):
             axfr_results.append(f"=== AXFR via {ns} ===\n{stdout}")
     if axfr_results:
-        with open(axfr_file, "w") as f:
+        with open(axfr_file, "w", encoding="utf-8") as f:
             f.write("\n".join(axfr_results) + "\n")
 
     info("zone transfer check selesai")

@@ -154,20 +154,24 @@ class Scope:
     def from_csv(cls, path: str) -> "Scope":
         """Parse CSV scope (gaya HackerOne/Bugcrowd). Non-web di-skip & dicatat."""
         allow, deny, skipped = [], [], []
-        with open(path, newline="") as f:
+        with open(path, newline="", encoding="utf-8", errors="replace") as f:
             reader = csv.DictReader(f)
             ident_col = _find_col(reader.fieldnames or [], _IDENT_KEYS)
 
             if not ident_col:
-                # header tak dikenal → anggap kolom pertama = identifier
+                # header tak dikenal → anggap kolom pertama = identifier.
+                # Baris pertama bisa header asing ("Scope", "Asset Name") atau
+                # sudah data (CSV tanpa header, cuma daftar domain). Lewati hanya
+                # bila tidak terlihat seperti host: tanpa titik atau berspasi.
                 f.seek(0)
-                for row in csv.reader(f):
-                    if not row:
+                for i, row in enumerate(csv.reader(f)):
+                    if not row:   # baris kosong
                         continue
-                    cell = row[0].strip()
-                    if cell.lower() in _IDENT_KEYS:   # lewati baris header
-                        continue
-                    pat = _norm(cell)
+                    if i == 0:
+                        first = _norm(row[0])
+                        if "." not in first or " " in first:   # baris header
+                            continue
+                    pat = _norm(row[0].strip())
                     if pat:
                         allow.append(pat)
                 return cls(allow, deny, skipped)
@@ -199,7 +203,7 @@ class Scope:
         """Auto-deteksi: .csv → parser CSV, selain itu → satu pola per baris."""
         if path.lower().endswith(".csv"):
             return cls.from_csv(path)
-        with open(path) as f:
+        with open(path, encoding="utf-8", errors="replace") as f:
             return cls.from_lines(f)
 
     # ── query ────────────────────────────────────────────────────

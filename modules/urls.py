@@ -100,7 +100,8 @@ def _categorize(urls: list[str]) -> dict[str, list[str]]:
         try:
             parsed = urlparse(url.lower())
             path   = parsed.path
-            qparams = set(parse_qs(parsed.query).keys())
+            # keep_blank_values agar ?url=/?file= (nilai kosong) tetap terkategori
+            qparams = set(parse_qs(parsed.query, keep_blank_values=True).keys())
         except Exception:
             continue
 

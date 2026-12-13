@@ -43,7 +43,7 @@ def run(target: str, target_dir: str):
         # Parse port yang terbuka
         ports = []
         if os.path.exists(naabu_out):
-            with open(naabu_out) as f:
+            with open(naabu_out, encoding="utf-8", errors="replace") as f:
                 for line in f:
                     line = line.strip()
                     if not line:
@@ -60,14 +60,14 @@ def run(target: str, target_dir: str):
         
         if not ports:
             info("tidak ada port terbuka yang ditemukan oleh Naabu")
-            with open(open_ports_file, "w") as f:
+            with open(open_ports_file, "w", encoding="utf-8") as f:
                 f.write("")
             return
 
         info(f"Naabu menemukan {len(ports)} port terbuka: {', '.join(ports)}")
 
         # Simpan list port mentah dulu sebagai cadangan ke open_ports.txt
-        with open(open_ports_file, "w") as f:
+        with open(open_ports_file, "w", encoding="utf-8") as f:
             for p in ports:
                 f.write(f"{p}/tcp               unknown              \n")
 
@@ -127,7 +127,7 @@ def run(target: str, target_dir: str):
         ports = []
         if os.path.exists(nmap_out):
             pattern = re.compile(r"^(\d+)/tcp\s+open")
-            with open(nmap_out) as f:
+            with open(nmap_out, encoding="utf-8", errors="replace") as f:
                 for line in f:
                     m = pattern.match(line.strip())
                     if m:
@@ -159,9 +159,11 @@ def run(target: str, target_dir: str):
 def _extract_open_ports(nmap_file: str, out_file: str):
     if not os.path.exists(nmap_file):
         return
-    pattern = re.compile(r"^(\d+/\w+)\s+open\s+(\S+)\s*(.*)")
+    # terima "open" maupun "open|filtered" agar konsisten dengan selektor port
+    # HTTP di :129 yang juga memperlakukan open|filtered sebagai open
+    pattern = re.compile(r"^(\d+/\w+)\s+open(?:\|filtered)?\s+(\S+)\s*(.*)")
     lines = []
-    with open(nmap_file) as f:
+    with open(nmap_file, encoding="utf-8", errors="replace") as f:
         for line in f:
             m = pattern.match(line.strip())
             if m:
@@ -170,9 +172,9 @@ def _extract_open_ports(nmap_file: str, out_file: str):
     
     # Cek hasil dulu sebelum overwrite. Jika kosong, jangan timpa file yang ada.
     if lines:
-        with open(out_file, "w") as f:
+        with open(out_file, "w", encoding="utf-8") as f:
             f.write("\n".join(lines) + "\n")
     elif not os.path.exists(out_file):
-        with open(out_file, "w") as f:
+        with open(out_file, "w", encoding="utf-8") as f:
             f.write("")
 

@@ -34,10 +34,11 @@ import ssl
 import json
 import urllib.request
 import urllib.error
+import urllib.parse
 from datetime import datetime
 
 from rich.markup import escape
-from core.utils import info, warn, err, section, console
+from core.utils import info, warn, err, section, console, target_folder_name
 from config import FASE_LIST, DEFAULT_USER_AGENT, SECRET_PATTERNS
 from core.scope import Scope
 
@@ -69,7 +70,13 @@ def _ssl_context() -> ssl.SSLContext:
 
 
 def _is_local_endpoint() -> bool:
-    return any(h in _BASE_URL for h in ("localhost", "127.0.0.1", "0.0.0.0", "::1"))
+    # Parse hostname; jangan substring-match. https://localhost.attacker.example
+    # bukan endpoint lokal meski mengandung token "localhost".
+    try:
+        host = (urllib.parse.urlparse(_BASE_URL).hostname or "").lower()
+    except ValueError:
+        return False
+    return host in {"localhost", "127.0.0.1", "0.0.0.0", "::1"} or host.endswith(".localhost")
 
 
 # ── privasi: redaksi, ZDR, peringatan ────────────────────────────────
@@ -122,11 +129,12 @@ def _ungrounded_hosts(answer: str, source: str, target: str) -> list[str]:
     root = _clean_target(target).lower()
     if not root or not answer:
         return []
-    src = source.lower()
+    src_hosts = set(re.findall(
+        r"\b(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+[a-z]{2,}\b", source.lower()))
     found = set()
     for m in re.finditer(r"\b(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+[a-z]{2,}\b", answer.lower()):
         host = m.group(0)
-        if (host == root or host.endswith("." + root)) and host not in src:
+        if (host == root or host.endswith("." + root)) and host not in src_hosts:
             found.add(host)
     return sorted(found)
 
@@ -186,8 +194,7 @@ def ping() -> tuple[bool, str]:
 def resolve_target_dir(output_dir: str, target: str) -> str:
     """Tentukan folder output target untuk run hari ini (samakan dengan runner)."""
     date_tag    = datetime.now().strftime("recon_%d_%m_%Y")
-    folder_name = target.replace("*.", "").replace("/", "_")
-    return os.path.join(output_dir, folder_name, date_tag)
+    return os.path.join(output_dir, target_folder_name(target), date_tag)
 
 
 def _load_report(target_dir: str) -> str | None:
@@ -201,7 +208,7 @@ def _load_report(target_dir: str) -> str | None:
     )
     if not txts:
         return None
-    with open(os.path.join(report_dir, txts[0])) as f:
+    with open(os.path.join(report_dir, txts[0]), encoding="utf-8", errors="replace") as f:
         return f.read()[:_MAX_CHARS]
 
 
@@ -414,7 +421,7 @@ def attack_suggestions(target: str, target_dir: str):
                    f"jangan ditindak tanpa verifikasi: {', '.join(ghosts)}\n")
 
     out = os.path.join(target_dir, "report", "ai_attack_suggestions.md")
-    with open(out, "w") as f:
+    with open(out, "w", encoding="utf-8") as f:
         f.write(f"# AI Attack Suggestions, {target}\n\n")
         f.write(f"*Dihasilkan {datetime.now():%Y-%m-%d %H:%M} via Gemini ({_MODEL}). "
                 f"Wajib verifikasi manual sebelum eksploitasi.*\n\n")
@@ -657,7 +664,7 @@ def chat_session(output_dir: str):
             continue
 
         action = intent.get("action", "chat")
-        msg    = intent.get("message", "").strip()
+        msg    = (intent.get("message") or "").strip()
 
         # ── set scope ────────────────────────────────────────────
         if action == "set_scope":

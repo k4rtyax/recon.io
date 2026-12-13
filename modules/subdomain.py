@@ -29,7 +29,7 @@ def _parse_tlsx(json_file: str, target: str) -> list[str]:
         return []
     suffix = "." + target
     hosts: set[str] = set()
-    with open(json_file) as f:
+    with open(json_file, encoding="utf-8", errors="replace") as f:
         for line in f:
             line = line.strip()
             if not line:
@@ -37,6 +37,9 @@ def _parse_tlsx(json_file: str, target: str) -> list[str]:
             try:
                 data = json.loads(line)
             except Exception:
+                continue
+            if not isinstance(data, dict):
+                # F1: baris JSON valid tapi bukan objek (angka/str/array) → lewati
                 continue
             names = list(data.get("subject_an") or [])
             cn = data.get("subject_cn")
@@ -92,7 +95,9 @@ def _filter_dns_wildcards(hosts: list[str], wc_ips: set[str]) -> tuple[list[str]
     return kept, dropped
 
 
-def run(target: str, target_dir: str):
+def run(target: str, target_dir: str, scope=None):
+    # D1: `scope` opsional. Bila diberikan, host difilter lewat scope SEBELUM
+    # ada kontak jaringan aktif (tlsx, dnsx, resolusi wildcard, probe httpx).
     out = os.path.join(target_dir, "subdomain")
     all_file   = os.path.join(out, "all_subdomains.txt")
     alive_file = os.path.join(out, "alive_subdomains.txt")
@@ -153,6 +158,10 @@ def run(target: str, target_dir: str):
         if os.path.exists(src):
             passive += read_lines(src)
     passive = sorted(set(passive))
+    # D1: tlsx melakukan TLS handshake ke tiap host, jadi host di luar scope
+    # harus dibuang di sini, bukan baru di filter akhir.
+    if scope is not None:
+        passive = scope.filter(passive)
     write_lines(passive_file, passive)
 
     tlsx_out = os.path.join(out, "tlsx_san.txt")
@@ -178,11 +187,18 @@ def run(target: str, target_dir: str):
     if alterx_available and dnsx_available:
         info("menjalankan AlterX untuk tebakan permutasi subdomain...")
         alt_out = os.path.join(out, "alterx_permutations.txt")
+        alt_in  = sf_out
+        # D1: seed & hasil permutasi difilter scope sebelum dnsx me-resolve
+        if scope is not None:
+            alt_in = os.path.join(out, "subfinder_scoped.txt")
+            write_lines(alt_in, scope.filter(read_lines(sf_out)))
         exec_cmd(
-            [TOOLS["alterx"], "-l", sf_out, "-silent", "-o", alt_out],
+            [TOOLS["alterx"], "-l", alt_in, "-silent", "-o", alt_out],
             timeout=t
         )
         info("AlterX selesai")
+        if scope is not None and os.path.exists(alt_out):
+            write_lines(alt_out, scope.filter(read_lines(alt_out)))
 
         info("menjalankan dnsx untuk resolusi DNS aktif...")
         exec_cmd(
@@ -201,7 +217,18 @@ def run(target: str, target_dir: str):
     for src in [sf_out, amass_out, osint_out, gh_out, tlsx_out, resolved_file]:
         if os.path.exists(src):
             subdomains += read_lines(src)
-    subdomains = sorted(set(subdomains))
+    # P6-05: normalisasi lewat core.scope._norm (buang skema/port/path) supaya
+    # host seperti 'api.example.com:8443' tetap bisa diresolusi dnsx/httpx.
+    from core.scope import _norm
+    subdomains = sorted({h for h in (_norm(s) for s in subdomains) if h})
+
+    # ── 3·scope. Buang host di luar scope SEBELUM ada kontak jaringan (D1) ──
+    if scope is not None:
+        before = len(subdomains)
+        subdomains = scope.filter(subdomains)
+        dropped = before - len(subdomains)
+        if dropped:
+            info(f"scope filter: {dropped} subdomain di luar scope dibuang, {len(subdomains)} tersisa")
 
     # ── 3a. Filter wildcard DNS ────────────────────────────────────
     wc_ips = _wildcard_ips(target)
@@ -234,14 +261,19 @@ def run(target: str, target_dir: str):
 
         entries = []
         if os.path.exists(httpx_json):
-            with open(httpx_json) as f:
+            with open(httpx_json, encoding="utf-8", errors="replace") as f:
                 for line in f:
                     if not line.strip():
                         continue
                     try:
-                        entries.append(json.loads(line))
+                        obj = json.loads(line)
                     except Exception as e:
                         warn(f"gagal parse baris httpx JSON: {e}")
+                        continue
+                    # F1: hanya terima objek; baris non-objek (angka/str/array)
+                    # membuat .get(...) di bawah crash.
+                    if isinstance(obj, dict):
+                        entries.append(obj)
 
         # ── 4a. Deteksi HTTP catch-all vhost ──────────────────────
         if entries:
@@ -285,7 +317,10 @@ def run(target: str, target_dir: str):
                 status = data.get("status_code", 0)
                 title = data.get("title", "")
                 tech_list = data.get("technologies") or data.get("tech") or []
-                tech = ",".join(tech_list)
+                if not isinstance(tech_list, list):
+                    tech_list = [tech_list]
+                # F1: paksa tiap item ke str agar ",".join tidak TypeError
+                tech = ",".join(str(x) for x in tech_list)
                 info_lines.append(f"{url} [{status}] [{title}] [{tech}]")
 
         write_lines(alive_file, clean_domains)

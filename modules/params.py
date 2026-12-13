@@ -63,13 +63,16 @@ def run(target: str, target_dir: str):
     # Parse hasil JSON arjun
     if os.path.exists(arjun_out):
         try:
-            with open(arjun_out) as f:
+            with open(arjun_out, encoding="utf-8", errors="replace") as f:
                 data = json.load(f)
             for url, val in data.items():
                 # arjun bisa mengembalikan {url: [params]} atau
                 # {url: {"params": [...], "method": ...}} tergantung versi
                 params = val.get("params", []) if isinstance(val, dict) else val
-                for p in (params or []):
+                # hanya proses list; cegah iterasi per-karakter bila val berupa string
+                if not isinstance(params, list):
+                    continue
+                for p in params:
                     all_results.append(f"{url} → param: {p}")
         except Exception as e:
             warn(f"gagal parse hasil arjun: {e}")

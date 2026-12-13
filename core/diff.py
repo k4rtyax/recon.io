@@ -5,7 +5,7 @@ Baseline disimpan per target, hanya selisihnya yang ditampilkan.
 
 import os
 
-from core.utils import warn, read_lines, write_lines
+from core.utils import warn, read_lines, write_lines, target_folder_name
 
 # ── file hasil yang dilacak antar-run ───────────────────────────
 TRACKED = [
@@ -25,12 +25,8 @@ TRACKED = [
 _MAX_SHOWN = 20
 
 
-def _folder_name(target: str) -> str:
-    return target.replace("*.", "").replace("/", "_")
-
-
 def _baseline_dir(target: str, output_dir: str) -> str:
-    return os.path.join(output_dir, _folder_name(target), ".baseline")
+    return os.path.join(output_dir, target_folder_name(target), ".baseline")
 
 
 def _load(path: str) -> set[str]:
@@ -102,4 +98,10 @@ def render(diff: dict, target: str) -> str:
             lines.append(f"    + {item}")
         if len(added) > _MAX_SHOWN:
             lines.append(f"    ... {len(added) - _MAX_SHOWN} lagi")
+        # header mencantumkan "-N hilang" tapi body sebelumnya hanya me-loop
+        # added; tampilkan juga host yang removed (mirror blok added di atas)
+        for item in removed[:_MAX_SHOWN]:
+            lines.append(f"    - {item}")
+        if len(removed) > _MAX_SHOWN:
+            lines.append(f"    ... {len(removed) - _MAX_SHOWN} lagi")
     return "\n".join(lines)

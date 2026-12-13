@@ -202,6 +202,10 @@ def _exec(cmd, timeout: int, shell: bool = False, input_data: str | None = None)
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
+        # Windows: tanpa encoding eksplisit dipakai codepage lokal (cp1252);
+        # byte non-cp1252 bikin decode gagal di reader-thread → stdout None.
+        encoding="utf-8",
+        errors="replace",
         # grup proses sendiri supaya _kill_tree bisa mematikan anak-anaknya
         start_new_session=(os.name != "nt"),
     )
@@ -225,20 +229,25 @@ def _exec(cmd, timeout: int, shell: bool = False, input_data: str | None = None)
         with _procs_lock:
             _procs.discard(proc)
 
+    # communicate bisa mengembalikan None (mis. decode error di reader-thread
+    # Windows) walau rc 0; jaga agar caller tak kena .strip()/.splitlines() di None
+    out = out or ""
+    errout = errout or ""
+
     if _cancel.is_set():
-        return -1, out or "", "dibatalkan"
+        return -1, out, "dibatalkan"
     return proc.returncode, out, errout
 
 
 def write_lines(path: str, lines: list[str]):
-    with open(path, "w") as f:
+    with open(path, "w", encoding="utf-8") as f:
         for line in lines:
             f.write(line.strip() + "\n")
 
 
 def read_lines(path: str) -> list[str]:
     try:
-        with open(path) as f:
+        with open(path, encoding="utf-8", errors="replace") as f:
             return [l.strip() for l in f if l.strip()]
     except FileNotFoundError:
         return []
@@ -251,6 +260,17 @@ def count_lines(path: str) -> int:
 def dedupe_file(path: str):
     lines = read_lines(path)
     write_lines(path, sorted(set(lines)))
+
+
+def target_folder_name(target: str) -> str:
+    """Nama folder output untuk target. Satu sumber untuk runner, diff, dan ai.
+
+    Selain '*.' dan '/', ':' dan '\\' juga diganti supaya target seperti
+    'host:8080' tidak menggagalkan os.makedirs di Windows dan backslash tidak
+    lolos jadi path '..'.
+    """
+    return (target.replace("*.", "")
+                  .replace("/", "_").replace("\\", "_").replace(":", "_"))
 
 
 _url_cache: dict[str, str] = {}

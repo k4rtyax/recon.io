@@ -38,8 +38,12 @@ def run(target: str, target_dir: str):
             continue
         try:
             parsed = urlparse(u)
+            # URL protocol-relative (//host/path): beri skema, jangan diperlakukan relatif
+            if u.startswith("//"):
+                js_url = "https:" + u
+                parsed = urlparse(js_url)
             # Jika relatif, gabungkan dengan base_url
-            if not parsed.scheme:
+            elif not parsed.scheme:
                 if u.startswith("/"):
                     js_url = f"{base_url}{u}"
                 else:
@@ -48,7 +52,7 @@ def run(target: str, target_dir: str):
             else:
                 js_url = u
                 
-            if parsed.path.endswith(".js"):
+            if parsed.path.endswith((".js", ".mjs")):
                 hostname = parsed.netloc.lower()
                 if ":" in hostname:
                     hostname = hostname.split(":")[0]
@@ -94,13 +98,19 @@ def run(target: str, target_dir: str):
                 if any(mk in matched for mk in SECRET_PLACEHOLDER_MARKERS):
                     continue
                 snippet = content[max(0, m.start()-20):m.end()+20].strip()
+                # satu temuan = satu baris (private key multi-baris tidak pecah)
+                snippet = " ".join(snippet.split())
                 secs.append(f"[{js_url}] {snippet}")
         return eps, ems, secs
 
     with ThreadPoolExecutor(max_workers=_JS_WORKERS) as executor:
         futures = {executor.submit(_fetch_and_parse, u): u for u in js_urls[:_JS_LIMIT]}
         for future in as_completed(futures):
-            eps, ems, secs = future.result()
+            # satu worker yang melempar exception jangan membatalkan agregasi
+            try:
+                eps, ems, secs = future.result()
+            except Exception:
+                continue
             endpoints_all.extend(eps)
             emails_all.extend(ems)
             secrets_all.extend(secs)

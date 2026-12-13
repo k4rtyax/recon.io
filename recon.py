@@ -25,7 +25,7 @@ sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 
 from config import FASE_LIST, DEFAULT_OUTPUT_DIR
 from core.utils import banner, section, info, warn, err, console
-from core.runner import run_target
+from core.runner import run_target, _resolve_target_dir
 
 
 def parse_args():
@@ -295,18 +295,23 @@ def _check_providers():
         console.print("\n  notifikasi   : [dim]belum diatur (RECON_NOTIFY_* di .env)[/dim]\n")
 
 
-def _find_alive_subs(output_dir: str, target: str) -> list[str]:
-    """Baca alive_subdomains.txt dari hasil subdomain phase yang baru saja jalan."""
-    from datetime import datetime
-    date_tag    = datetime.now().strftime("recon_%d_%m_%Y")
-    folder_name = target.replace("*.", "").replace("/", "_")
-    alive_file  = os.path.join(output_dir, folder_name, date_tag, "subdomain", "alive_subdomains.txt")
+def _find_alive_subs(output_dir: str, target: str, target_dir: str | None = None) -> list[str]:
+    """Baca alive_subdomains.txt dari folder run subdomain yang baru saja jalan.
+
+    `target_dir` adalah folder yang DIKEMBALIKAN run_target; pakai itu dan jangan
+    hitung ulang dari datetime.now() (G1): recon panjang bisa melewati tengah
+    malam dan --resume bisa memakai folder bertanggal lampau. Bila tidak diberi,
+    cari folder run terakhir yang benar-benar ada, bukan tanggal hari ini.
+    """
+    if target_dir is None:
+        target_dir = _resolve_target_dir(target, output_dir, resume=True)
+    alive_file = os.path.join(target_dir, "subdomain", "alive_subdomains.txt")
 
     if not os.path.exists(alive_file):
         return []
 
     subs = []
-    with open(alive_file) as f:
+    with open(alive_file, encoding="utf-8", errors="replace") as f:
         for line in f:
             cleaned = _clean_target(line.strip())
             cleaned = cleaned.split("/")[0]  # buang path jika ada
@@ -321,7 +326,7 @@ def _load_targets_from_file(path: str) -> list[str]:
         err(f"file tidak ditemukan: {path}")
         sys.exit(1)
     targets = []
-    with open(path) as f:
+    with open(path, encoding="utf-8", errors="replace") as f:
         for line in f:
             line = line.strip()
             if line and not line.startswith("#"):
@@ -345,12 +350,12 @@ def _setup_ai_wizard():
             shutil.copy(env_ex, env_path)
             info("dibuat .env dari template")
         else:
-            with open(env_path, "w") as f:
+            with open(env_path, "w", encoding="utf-8") as f:
                 f.write("# recon.io, konfigurasi\n")
 
     def _read_val(key: str) -> str:
         try:
-            with open(env_path) as f:
+            with open(env_path, encoding="utf-8", errors="replace") as f:
                 for line in f:
                     line = line.strip()
                     if line.startswith("#") or "=" not in line:
@@ -365,7 +370,7 @@ def _setup_ai_wizard():
     def _set_val(key: str, val: str):
         """Set key di .env: replace kemunculan pertama, sisanya tetap komentar."""
         try:
-            with open(env_path) as f:
+            with open(env_path, encoding="utf-8", errors="replace") as f:
                 lines = f.readlines()
         except Exception:
             lines = []
@@ -388,13 +393,13 @@ def _setup_ai_wizard():
                 out.append(line)
         if first:
             out.append(f"{key}={val}\n")
-        with open(env_path, "w") as f:
+        with open(env_path, "w", encoding="utf-8") as f:
             f.writelines(out)
 
     def _comment_val(key: str):
         """Nonaktifkan key (komentar-kan baris aktif saja)."""
         try:
-            with open(env_path) as f:
+            with open(env_path, encoding="utf-8", errors="replace") as f:
                 lines = f.readlines()
         except Exception:
             return
@@ -405,7 +410,7 @@ def _setup_ai_wizard():
                 out.append(f"# {line.rstrip()}\n")
             else:
                 out.append(line)
-        with open(env_path, "w") as f:
+        with open(env_path, "w", encoding="utf-8") as f:
             f.writelines(out)
 
     def _validate_key(provider: str, key: str, base_url: str = "") -> tuple[bool, str]:
@@ -684,9 +689,18 @@ def _setup_ai_wizard():
 
 
 def _pick_fases(args) -> list[str]:
-    """Daftar fase dari --fase / -A / default. Keluar bila ada fase tidak dikenal."""
+    """Daftar fase dari --fase / -A / default. Keluar bila ada fase tidak dikenal.
+
+    G4: bila --fase hanya berisi pemisah (mis. ',') sehingga kosong setelah
+    diparse, itu dianggap error: keluar dengan kode non-zero, bukan diam-diam
+    menjalankan nol fase lalu exit 0.
+    """
     if args.fase:
         fases = [f.strip() for f in args.fase.split(",") if f.strip()]
+        if not fases:
+            err(f"--fase {args.fase!r} kosong setelah diparse, tidak ada fase valid")
+            err(f"gunakan --list-fase untuk melihat daftar fase")
+            sys.exit(1)
         invalid = [f for f in fases if f not in FASE_LIST]
         if invalid:
             err(f"fase tidak dikenal: {', '.join(invalid)}")
@@ -906,15 +920,16 @@ def main():
         # step 1: enumerasi subdomain di root
         section(f"[1] enumerasi subdomain, {root}")
         try:
-            run_target(target=root, output_dir=args.output, fases=["subdomain"],
-                       resume=args.resume)
+            root_dir = run_target(target=root, output_dir=args.output, fases=["subdomain"],
+                                  resume=args.resume, scope=scope)
         except KeyboardInterrupt:
             console.print()
             warn("dihentikan oleh pengguna (Ctrl+C)")
             sys.exit(0)
 
-        # step 2: load subdomain aktif
-        alive_subs = _find_alive_subs(args.output, root)
+        # step 2: load subdomain aktif dari folder yang DIKEMBALIKAN run_target
+        # (jangan hitung ulang tanggal — G1)
+        alive_subs = _find_alive_subs(args.output, root, root_dir)
         if not alive_subs:
             warn("tidak ada subdomain aktif ditemukan, recon-subs berhenti")
             sys.exit(0)
@@ -957,13 +972,14 @@ def main():
 
         section("semua subdomain selesai")
         info(f"hasil disimpan di: {args.output}")
-        return
+        return 0
 
     total = len(targets)
     info(f"total target  : {total}")
     info(f"fase          : {', '.join(fases)}")
     info(f"output        : {args.output}")
 
+    ran_ok = False   # G-s1: lacak apakah ada target yang benar-benar jalan
     for i, target in enumerate(targets, 1):
         if scope:
             in_scope, reason = scope.check(target)
@@ -977,6 +993,7 @@ def main():
                 output_dir=args.output,
                 fases=fases,
                 resume=args.resume,
+                scope=scope,
             )
         except KeyboardInterrupt:
             console.print()
@@ -986,6 +1003,7 @@ def main():
             err(f"error pada target {target}: {exc}")
             continue
 
+        ran_ok = True
         if args.verify:
             _run_verify(target, target_dir, scope)
 
@@ -993,7 +1011,11 @@ def main():
 
     section("semua target selesai")
     info(f"hasil disimpan di: {args.output}")
+    # G-s1: kode non-zero bila tak ada satu pun target yang sukses dijalankan
+    # (semua di luar scope / semua error), supaya CI bisa mendeteksi kegagalan.
+    return 0 if ran_ok else 1
 
 
 if __name__ == "__main__":
-    main()
+    # G-s1: teruskan kode keluaran main() ke proses supaya exit code bermakna.
+    sys.exit(main())

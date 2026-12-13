@@ -41,7 +41,7 @@ def run(target: str, target_dir: str):
     if tool_available(TOOLS["wafw00f"]):
         waf_out = os.path.join(out, "waf.txt")
         code, stdout, _ = exec_cmd([TOOLS["wafw00f"], url], timeout=t)
-        with open(waf_out, "w") as f:
+        with open(waf_out, "w", encoding="utf-8") as f:
             f.write(stdout)
         info("wafw00f selesai")
     else:
@@ -54,7 +54,7 @@ def run(target: str, target_dir: str):
          "--max-time", "15", url],
         timeout=t,
     )
-    with open(hdr_out, "w") as f:
+    with open(hdr_out, "w", encoding="utf-8") as f:
         f.write(stdout)
     info("headers grab selesai")
 
@@ -120,7 +120,7 @@ def _favicon_hash(base_url: str, out: str):
         return
 
     fhash = mmh3.hash(base64.encodebytes(data))
-    with open(os.path.join(out, "favicon_hash.txt"), "w") as f:
+    with open(os.path.join(out, "favicon_hash.txt"), "w", encoding="utf-8") as f:
         f.write(f"favicon : {ico_url}\n")
         f.write(f"mmh3    : {fhash}\n\n")
         f.write("query untuk cari host lain dengan favicon sama:\n")
@@ -134,18 +134,21 @@ def _parse_httpx_tech(json_file: str, tech_file: str):
     if not os.path.exists(json_file):
         return
     techs = set()
-    try:
-        with open(json_file) as f:
-            for line in f:
-                if not line.strip():
-                    continue
+    with open(json_file, encoding="utf-8", errors="replace") as f:
+        for line in f:
+            if not line.strip():
+                continue
+            # try/except per baris (lihat subdomain.py:237-244): satu baris JSON
+            # rusak tidak boleh menggugurkan baris valid sesudahnya
+            try:
                 data = json.loads(line)
-                # httpx returns a list of tech in 'tech' key
-                for t in (data.get("technologies") or data.get("tech") or []):
-                    techs.add(t)
-    except Exception as e:
-        warn(f"gagal membaca hasil teknologi httpx: {e}")
-        
-    with open(tech_file, "w") as f:
+            except Exception as e:
+                warn(f"gagal parse baris teknologi httpx: {e}")
+                continue
+            # httpx returns a list of tech in 'tech' key
+            for t in (data.get("technologies") or data.get("tech") or []):
+                techs.add(t)
+
+    with open(tech_file, "w", encoding="utf-8") as f:
         for t in sorted(techs):
             f.write(t + "\n")
