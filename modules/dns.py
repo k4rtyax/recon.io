@@ -5,7 +5,7 @@ Menggunakan whois dan dig.
 
 import os
 from core import guard
-from core.utils import info, warn, tool_available, read_lines, write_lines
+from core.utils import info, warn, read_lines, write_lines
 from core.scope import _norm
 from config import TIMEOUTS, TOOLS
 
@@ -42,18 +42,18 @@ def run(target: str, target_dir: str):
     out = os.path.join(target_dir, "dns")
     t = TIMEOUTS["dns"]
 
-    if not tool_available(TOOLS["dig"]):
+    if guard.missing("dig"):
         warn("dig tidak ditemukan, fase DNS dilewati")
         return
 
     # ── whois ────────────────────────────────────────────────────
-    if tool_available(TOOLS["whois"]):
+    if guard.usable("whois"):
         code, stdout, _ = g.run_tool("whois", [TOOLS["whois"], target], hosts=[target], timeout=t)
         if stdout:
             with open(os.path.join(out, "whois.txt"), "w", encoding="utf-8") as f:
                 f.write(stdout)
         info("whois selesai")
-    else:
+    elif guard.missing("whois"):
         warn("whois tidak ditemukan, dilewati")
 
     # ── dig records / dnsx ────────────────────────────────────────
@@ -70,7 +70,7 @@ def run(target: str, target_dir: str):
     # file alive bisa berasal dari run lama tanpa scope: saring ulang
     clean_hosts = g.filter(clean_hosts, action="filter:dns")
 
-    if clean_hosts and tool_available(TOOLS["dnsx"]):
+    if clean_hosts and guard.usable("dnsx"):
         info("menjalankan dnsx untuk resolusi DNS massal subdomain...")
         temp_dns_file = os.path.join(out, "temp_dns_targets.txt")
         write_lines(temp_dns_file, clean_hosts)

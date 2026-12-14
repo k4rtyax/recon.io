@@ -12,7 +12,7 @@ import base64
 import urllib.request
 from urllib.parse import urljoin
 from core import guard
-from core.utils import info, warn, tool_available, get_working_url
+from core.utils import info, warn, get_working_url
 from config import DEFAULT_USER_AGENT, TIMEOUTS, TOOLS
 
 
@@ -23,7 +23,7 @@ def run(target: str, target_dir: str):
     t = TIMEOUTS["fingerprint"]
 
     # ── httpx (technology detect) ─────────────────────────────────
-    if tool_available(TOOLS["httpx"]):
+    if guard.usable("httpx"):
         httpx_json = os.path.join(out, "httpx_tech.json")
         g.run_tool(
             "httpx",
@@ -37,17 +37,17 @@ def run(target: str, target_dir: str):
         tech_file = os.path.join(out, "tech_stack.txt")
         _parse_httpx_tech(httpx_json, tech_file)
         info("httpx tech-detect selesai")
-    else:
+    elif guard.missing("httpx"):
         warn("httpx tidak ditemukan, tech-detect dilewati")
 
     # ── wafw00f ──────────────────────────────────────────────────
-    if tool_available(TOOLS["wafw00f"]):
+    if guard.usable("wafw00f"):
         waf_out = os.path.join(out, "waf.txt")
         code, stdout, _ = g.run_tool("wafw00f", [TOOLS["wafw00f"], url], hosts=[url], timeout=t)
         with open(waf_out, "w", encoding="utf-8") as f:
             f.write(stdout)
         info("wafw00f selesai")
-    else:
+    elif guard.missing("wafw00f"):
         warn("wafw00f tidak ditemukan, dilewati")
 
     # ── headers via curl ─────────────────────────────────────────

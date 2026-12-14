@@ -6,7 +6,7 @@ Menggunakan ffuf (modern Go-based fuzzer) sebagai default utama.
 import os
 import json
 from core import guard
-from core.utils import info, warn, tool_available, get_working_url
+from core.utils import info, warn, get_working_url
 from config import DEFAULT_USER_AGENT, TIMEOUTS, TOOLS, WORDLIST_PATHS
 
 _WORDLIST_URL     = "https://raw.githubusercontent.com/v0re/dirb/master/wordlists/common.txt"
@@ -53,7 +53,7 @@ def run(target: str, target_dir: str):
         return
 
     # ── Gunakan ffuf sebagai alat utama ───────────────────────────
-    if tool_available(TOOLS["ffuf"]):
+    if guard.usable("ffuf"):
         info("menjalankan ffuf directory brute-force...")
         code, stdout, stderr = guard.current().run_tool(
             "ffuf",
@@ -75,7 +75,8 @@ def run(target: str, target_dir: str):
         _parse_ffuf_results(ffuf_out, result_file, out)
         return
 
-    warn("ffuf tidak ditemukan, dirbrute dilewati")
+    if guard.missing("ffuf"):
+        warn("ffuf tidak ditemukan, dirbrute dilewati")
 
 
 def _parse_ffuf_results(json_file: str, txt_file: str, out_dir: str):

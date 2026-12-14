@@ -4,7 +4,7 @@ Fase 7: Security Headers, Takeover, CORS & Vulnerability Scanning
 
 import os
 from core import guard
-from core.utils import info, warn, finding, sink_active, write_lines, tool_available, get_working_url
+from core.utils import info, warn, finding, sink_active, write_lines, get_working_url
 from config import REQUIRED_SECURITY_HEADERS, TIMEOUTS, TOOLS
 
 
@@ -126,7 +126,7 @@ def run(target: str, target_dir: str):
     # diserahkan ke nuclei / subzy
     if os.path.exists(alive_file):
         alive_file = g.scoped_file(alive_file)
-    if tool_available(TOOLS["nuclei"]):
+    if guard.usable("nuclei"):
         nuclei_out = os.path.join(out, "nuclei_results.txt")
         if os.path.exists(alive_file) and os.path.getsize(alive_file) > 0:
             info("menjalankan nuclei scan massal pada subdomain aktif...")
@@ -151,12 +151,12 @@ def run(target: str, target_dir: str):
                 hosts=[url], timeout=t,
             )
         info("nuclei selesai")
-    else:
+    elif guard.missing("nuclei"):
         warn("nuclei tidak ditemukan, dilewati")
 
     # ── subdomain takeover ────────────────────────────────────────
     takeover_out = os.path.join(out, "takeover.txt")
-    if tool_available(TOOLS["subzy"]) and os.path.exists(alive_file):
+    if guard.usable("subzy") and os.path.exists(alive_file):
         info("menjalankan subzy takeover check...")
         g.run_tool(
             "subzy",
@@ -164,7 +164,7 @@ def run(target: str, target_dir: str):
             list_file=alive_file, timeout=t,
         )
         info("subzy selesai")
-    elif tool_available(TOOLS["nuclei"]) and os.path.exists(alive_file):
+    elif guard.usable("nuclei") and os.path.exists(alive_file):
         info("menjalankan nuclei takeover templates...")
         g.run_tool(
             "nuclei",

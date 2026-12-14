@@ -129,6 +129,17 @@ def parse_args():
         ),
     )
     parser.add_argument(
+        "--tools",
+        metavar="TOOL",
+        dest="tools",
+        default=None,
+        help=(
+            "hanya jalankan tool ini, pisahkan dengan koma; tool lain dilewati.\n"
+            "tanpa --fase, fase diturunkan dari tool-nya.\n"
+            "contoh: --tools subfinder,httpx  (subdomain + cek host hidup saja)"
+        ),
+    )
+    parser.add_argument(
         "--validate",
         action="store_true",
         help=(
@@ -260,7 +271,16 @@ def parse_args():
         if unknown:
             parser.error(f"--deny-tools: tool tidak dikenal: {', '.join(unknown)}\n"
                          f"tersedia: {', '.join(sorted(guard.TOOL_POLICY))}")
-    guard.set_defaults(args.policy, deny)
+    args.only_tools = None
+    if args.tools is not None:
+        known, unknown = guard.parse_tools(args.tools)
+        if unknown or not known:
+            from config import TOOL_FASES
+            parser.error(f"--tools: tool tidak dikenal: {', '.join(unknown) or '-'}\n"
+                         f"tersedia: {', '.join(TOOL_FASES)}")
+        args.only_tools = known
+    # di TUI pilihan tool hanya berlaku untuk run autorun, bukan run chat sesudahnya
+    guard.set_defaults(args.policy, deny, None if args.tui else args.only_tools)
     return args, parser
 
 
@@ -280,6 +300,7 @@ contoh penggunaan:
   python recon.py -d example.com --diff --notify
   python recon.py -d example.com --scope scope.txt --policy active
   python recon.py -d example.com --deny-tools nmap,naabu,ffuf
+  python recon.py -d example.com --tools subfinder,httpx
   python recon.py -d example.com --validate
   python recon.py -d example.com --findings
   python recon.py -d example.com --findings --validate
@@ -814,6 +835,9 @@ def _pick_fases(args) -> list[str]:
         return fases
     if args.A:
         return ["subdomain", "dns", "ports"]
+    if getattr(args, "only_tools", None):
+        from core import guard
+        return guard.fases_for_tools(args.only_tools)
     return list(FASE_LIST)
 
 
@@ -995,7 +1019,8 @@ def main():
                 if not in_scope:
                     err(f"{target} di luar scope ({reason})")
                     sys.exit(1)
-            autorun = {"target": target, "fases": fases, "resume": args.resume}
+            autorun = {"target": target, "fases": fases, "resume": args.resume,
+                       "tools": args.only_tools}
         run_tui(args.output, scope, autorun=autorun)
         sys.exit(0)
 

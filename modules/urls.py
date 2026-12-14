@@ -8,7 +8,7 @@ import os
 import re
 from urllib.parse import urlparse, parse_qs
 from core import guard
-from core.utils import info, warn, tool_available, read_lines, write_lines, get_working_url
+from core.utils import info, warn, read_lines, write_lines, get_working_url
 from config import URL_CATEGORIES, TIMEOUTS, TOOLS
 
 
@@ -21,7 +21,7 @@ def run(target: str, target_dir: str):
     all_urls = []
 
     # ── 1. katana (crawling aktif) ────────────────────────────────
-    if tool_available(TOOLS["katana"]):
+    if guard.usable("katana"):
         kat_out = os.path.join(out, "katana.txt")
         url = get_working_url(target)
         # -cs/-cos: crawler dibatasi ke pola scope (bawaan katana: root domain)
@@ -33,17 +33,17 @@ def run(target: str, target_dir: str):
         if os.path.exists(kat_out):
             all_urls += read_lines(kat_out)
         info("katana selesai")
-    else:
+    elif guard.missing("katana"):
         warn("katana tidak ditemukan")
 
     # ── 2. gau / waybackurls (URL historis) ───────────────────────
-    if tool_available(TOOLS["gau"]):
+    if guard.usable("gau"):
         gau_out = os.path.join(out, "gau.txt")
         g.run_tool("gau", [TOOLS["gau"], target, "--o", gau_out], hosts=[target], timeout=t)
         if os.path.exists(gau_out):
             all_urls += read_lines(gau_out)
         info("gau selesai")
-    elif tool_available(TOOLS["waybackurls"]):
+    elif guard.usable("waybackurls"):
         wb_out = os.path.join(out, "waybackurls.txt")
         code, stdout, _ = g.run_tool(
             "waybackurls", [TOOLS["waybackurls"]],
@@ -53,7 +53,7 @@ def run(target: str, target_dir: str):
             write_lines(wb_out, stdout.splitlines())
             all_urls += stdout.splitlines()
         info("waybackurls selesai")
-    else:
+    elif guard.missing("gau") or guard.missing("waybackurls"):
         warn("gau/waybackurls tidak ditemukan, URL historis dilewati")
 
     if not all_urls:

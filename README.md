@@ -74,6 +74,7 @@ recon --check                                 # cek tools dan API mana yang suda
 | `--scope FILE` | batasi ke target in-scope saja (file `.txt`/`.csv` HackerOne) |
 | `--policy LEVEL` | batas kelas tool: `passive`, `active`, atau `intrusive` (default) |
 | `--deny-tools A,B` | larang tool tertentu, contoh: `nmap,naabu,ffuf` |
+| `--tools A,B` | hanya jalankan tool ini, contoh: `subfinder,httpx` (fase diturunkan otomatis) |
 | `--validate` | validasi kandidat temuan dengan cek deterministik setelah recon |
 | `--findings` | tampilkan triase temuan run terakhir tanpa recon ulang |
 | `--mark ID=STATUS` | tandai temuan `dilaporkan` / `diabaikan` / `baru` |
@@ -92,8 +93,9 @@ recon --check                                 # cek tools dan API mana yang suda
 ## Mode TUI
 
 Jalankan `recon` tanpa argumen untuk membuka mode layar penuh. Sebut targetnya di prompt,
-misalnya `example.com fokus urls,js`, lalu konfirmasi dengan `y`. Kalau AI aktif, kamu bisa
-bicara biasa saja.
+misalnya `example.com fokus urls,js`, lalu konfirmasi dengan `y`. Untuk memakai tool tertentu
+saja, sebut namanya: `example.com pakai subfinder,httpx` (ketik `tools` untuk daftarnya).
+Kalau AI aktif, kamu bisa bicara biasa saja, mis. "subdomain example.com pakai subfinder aja".
 
 ```
 recon                                              # buka TUI, pilih target di dalam
@@ -177,6 +179,7 @@ redirect. Redirect ke host luar scope (misalnya SSO pihak ketiga) tidak diikuti.
 ```
 recon -d example.com --policy active               # program melarang scan otomatis
 recon -d example.com --deny-tools nmap,naabu,ffuf  # larang tool tertentu saja
+recon -d example.com --tools subfinder,httpx       # hanya tool ini, sisanya dilewati
 ```
 
 **Audit.** Setiap keputusan, diizinkan maupun ditolak, dicatat di `audit.jsonl` dalam folder

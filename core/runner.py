@@ -227,6 +227,7 @@ def run_target(
     on_fase=None,
     *,
     scope=None,
+    only_tools=None,
 ) -> str | None:
     """Jalankan semua fase untuk satu target.
 
@@ -240,6 +241,10 @@ def run_target(
     di <folder run>/audit.jsonl. Tanpa scope, pagarnya target + subdomainnya.
     Target yang di luar scope ditolak di sini dengan GuardDenied, siapa pun
     pemanggilnya (CLI, TUI, atau usulan AI).
+
+    `only_tools` opsional: daftar tool dari config.TOOL_FASES. Bila diisi, hanya
+    tool itu yang dijalankan; tool lain di fase yang sama dilewati tanpa
+    peringatan (tetap tercatat di audit). None = semua tool.
 
     Recon bisa dihentikan dari thread lain lewat core.utils.cancel_all().
 
@@ -290,10 +295,13 @@ def run_target(
     for fase in done_fases + dropped:
         _notify(on_fase, fase, "skip")
 
-    with guard.session(target, target_dir, scope) as g:
+    with guard.session(target, target_dir, scope, only_tools=only_tools) as g:
         info(f"policy : {g.level}" + (f", dilarang: {', '.join(sorted(g.deny_tools))}" if g.deny_tools else ""))
+        if g.only_tools is not None:
+            info(f"tool   : {', '.join(sorted(g.only_tools)) or '-'} (tool lain dilewati)")
         g.event("start", why, fases=list(fases), resume=resume, policy=g.level,
                 deny_tools=sorted(g.deny_tools),
+                only_tools=sorted(g.only_tools) if g.only_tools is not None else None,
                 scope=scope.summary() if scope is not None else None)
         _run_waves(waves, target, target_dir, on_fase, total, done_fases)
         g.event("end", g.summary())

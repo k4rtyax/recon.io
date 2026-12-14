@@ -18,12 +18,23 @@ from textual.containers import Horizontal, Vertical
 from textual.theme import Theme
 from textual.widgets import DataTable, Footer, Input, ProgressBar, RichLog, Static
 
-from config import FASE_LIST, DEFAULT_OUTPUT_DIR
+from config import FASE_LIST, DEFAULT_OUTPUT_DIR, TOOL_FASES, TOOL_ALIASES
 from core import utils
 
 
 _HOST_RE = re.compile(r"\b((?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+[a-z]{2,})\b", re.I)
 _FASE_RE = re.compile(r"(?:--fase|fase|fokus|fokusin)\s+([a-z0-9,\s]+)", re.I)
+# nama tool sebagai kata utuh; "github" di dalam "github.com" tidak dihitung
+_TOOL_NAMES = sorted(list(TOOL_FASES) + list(TOOL_ALIASES), key=len, reverse=True)
+_TOOL_RE = re.compile(
+    r"(?<![\w.-])(" + "|".join(re.escape(t) for t in _TOOL_NAMES) + r")(?![\w-]|\.\w)", re.I)
+# kata sambung yang boleh ada di perintah sederhana tanpa perlu AI
+_FILLER = {
+    "recon", "scan", "jalankan", "jalanin", "run", "cek", "target", "domain",
+    "pakai", "pake", "dengan", "pakek", "sama", "dan", "and", "saja", "aja", "doang",
+    "cuma", "hanya", "only", "tool", "tools", "fase", "fokus", "fokusin", "di", "ke",
+    "untuk", "buat", "yang", "the", "with", "using", "use",
+}
 
 _QUIT  = {"exit", "quit", "keluar", "q"}
 _YES   = {"y", "ya", "yes", "ok", "oke", "lanjut", "gas"}
@@ -146,7 +157,9 @@ def _clean_target(raw: str) -> str:
 
 
 def _parse_local(text: str) -> dict | None:
-    """Intent tanpa AI: '<domain>' atau 'recon <domain> fase urls,js'."""
+    """Intent tanpa AI: '<domain>', 'recon <domain> fase urls,js', atau
+    '<domain> pakai subfinder, httpx'. Key 'simple' False bila teks memuat
+    kata lain yang tidak dipahami parser ini (sebaiknya diteruskan ke AI)."""
     host = _HOST_RE.search(text)
     if not host:
         return None
@@ -157,7 +170,18 @@ def _parse_local(text: str) -> dict | None:
         picked = [f.strip() for f in re.split(r"[,\s]+", m.group(1)) if f.strip()]
         fases  = [f for f in picked if f in FASE_LIST] or None
 
-    return {"action": "run", "target": host.group(1), "fases": fases}
+    tools = []
+    for t in _TOOL_RE.findall(text):
+        t = TOOL_ALIASES.get(t.lower(), t.lower())
+        if t not in tools:
+            tools.append(t)
+
+    rest = _TOOL_RE.sub(" ", text.replace(host.group(1), " "))
+    words = [w for w in re.split(r"[^a-z0-9-]+", rest.lower()) if w]
+    simple = all(w in _FILLER or w in FASE_LIST for w in words)
+
+    return {"action": "run", "target": host.group(1), "fases": fases,
+            "tools": tools or None, "simple": simple}
 
 
 class ReconTUI(App):
@@ -263,7 +287,7 @@ class ReconTUI(App):
 
     def __init__(self, output_dir: str = DEFAULT_OUTPUT_DIR, scope=None, autorun: dict | None = None):
         super().__init__()
-        # autorun {"target", "fases", "resume"}: langsung recon tanpa konfirmasi (-d target --tui)
+        # autorun {"target", "fases", "resume", "tools"}: langsung recon tanpa konfirmasi (-d target --tui)
         self.autorun    = autorun
         self.output_dir = output_dir
         self.scope      = scope
@@ -352,7 +376,9 @@ class ReconTUI(App):
         if self.autorun:
             run = self.autorun
             self._say(f"recon: {run['target']}  ·  {', '.join(run['fases'])}", "bold")
-            self._start(run["target"], run["fases"], run.get("resume", False))
+            if run.get("tools"):
+                self._say(f"tool : {', '.join(run['tools'])} (tool lain dilewati)", "bold")
+            self._start(run["target"], run["fases"], run.get("resume", False), run.get("tools"))
 
     def on_unmount(self):
         utils.set_sink(None)
@@ -594,6 +620,10 @@ class ReconTUI(App):
         if cmd in {"fase", "fases", "list-fase"}:
             self._say("fase tersedia: " + ", ".join(FASE_LIST), "cyan")
             return
+        if cmd in {"tool", "tools", "list-tool"}:
+            for t, fs in TOOL_FASES.items():
+                self._say(f"{t:<18} {', '.join(fs)}", "cyan")
+            return
         if cmd in {"bantuan", "help", "?"}:
             self._help()
             return
@@ -611,15 +641,18 @@ class ReconTUI(App):
     def _help(self):
         self._say("example.com                 jalankan semua fase", "cyan")
         self._say("example.com fokus urls,js   pilih fase tertentu", "cyan")
-        self._say("fase                        daftar fase", "cyan")
+        self._say("example.com pakai subfinder,httpx   hanya tool itu", "cyan")
+        self._say("fase / tools                daftar fase / tool", "cyan")
         self._say("keluar                      tutup TUI", "cyan")
 
     def _handle(self, text: str):
         got = _parse_local(text)
 
-        if not got and self.use_ai:
+        # parser lokal hanya dipakai untuk perintah yang ia pahami seluruhnya;
+        # kalimat bebas ("subdomain aja tapi yang pasif") diteruskan ke AI
+        if self.use_ai and (not got or not got.get("simple")):
             self._set_status("menghubungi AI...")
-            got = self._ask_ai(text)
+            got = self._ask_ai(text) or got
             self._set_status("")
 
         if not got:
@@ -647,10 +680,18 @@ class ReconTUI(App):
                 self._say(f"{target} di luar scope ({reason}), tidak dijalankan.", "bold red")
                 return
 
-        fases = [f for f in (got.get("fases") or []) if f in FASE_LIST] or list(FASE_LIST)
-        self.pending = {"target": target, "fases": fases}
+        from core import guard
+        fases, tools, unknown = guard.plan(got.get("fases"), got.get("tools"))
+        if unknown:
+            self._say(f"tool tidak dikenal, diabaikan: {', '.join(unknown)}", "bold yellow")
+        if tools == []:
+            self._say("tidak ada tool yang dikenal, ketik 'tools' untuk daftarnya.", "bold yellow")
+            return
+        self.pending = {"target": target, "fases": fases, "tools": tools}
         self._blank()
         self._say(f"rencana: {target}  ·  {', '.join(fases)}", "bold")
+        if tools:
+            self._say(f"tool   : {', '.join(tools)} (tool lain dilewati)", "bold")
         self._say(f"output : {self.output_dir}", "dim")
         self._set_status("jalankan? [y/n]", "bold yellow")
 
@@ -677,11 +718,11 @@ class ReconTUI(App):
                 self._say("dibatalkan, jawab y atau n.", "dim")
             return
 
-        self._start(plan["target"], plan["fases"])
+        self._start(plan["target"], plan["fases"], tools=plan.get("tools"))
 
     # ── eksekusi recon ───────────────────────────────────────────
 
-    def _start(self, target: str, fases: list[str], resume: bool = False):
+    def _start(self, target: str, fases: list[str], resume: bool = False, tools=None):
         self.target     = target
         self.target_dir = None
         self._reset_fases(fases)
@@ -691,15 +732,16 @@ class ReconTUI(App):
         self.stopping   = False
         self.refresh_bindings()
         self._set_status("recon berjalan...", "bold green")
-        self._run_recon(target, fases, resume)
+        self._run_recon(target, fases, resume, tools)
 
     @work(thread=True, exclusive=True)
-    def _run_recon(self, target: str, fases: list[str], resume: bool = False):
+    def _run_recon(self, target: str, fases: list[str], resume: bool = False, tools=None):
         from core.runner import run_target
         try:
             target_dir = run_target(
                 target=target, output_dir=self.output_dir, fases=fases,
                 resume=resume, on_fase=self._on_fase, scope=self.scope,
+                only_tools=tools,
             )
         except Exception as exc:
             self.call_from_thread(self._finish, None, str(exc))

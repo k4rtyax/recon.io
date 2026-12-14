@@ -7,7 +7,7 @@ Input: idor_hint, exposed_tool, params_urls, ssrf_prone, path_traversal (dari fa
 import os
 import json
 from core import guard
-from core.utils import info, warn, tool_available, read_lines, write_lines
+from core.utils import info, warn, read_lines, write_lines
 from config import TIMEOUTS, TOOLS, DEFAULT_USER_AGENT
 
 
@@ -17,8 +17,9 @@ def run(target: str, target_dir: str):
     urls_dir = os.path.join(target_dir, "urls")
     t        = TIMEOUTS["params"]
 
-    if not tool_available(TOOLS["arjun"]):
-        warn("arjun tidak ditemukan, parameter discovery dilewati")
+    if not guard.usable("arjun"):
+        if guard.missing("arjun"):
+            warn("arjun tidak ditemukan, parameter discovery dilewati")
         return
 
     # Kumpulkan endpoint prioritas dari output fase urls

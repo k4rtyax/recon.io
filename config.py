@@ -119,6 +119,39 @@ FASE_LIST = [
     "buckets",
 ]
 
+# Tool yang bisa dipilih user (--tools, atau "subfinder sama httpx saja" di chat),
+# beserta fase tempat tool itu dipakai; fase pertama = fase utamanya. Tool di
+# luar daftar ini (curl, http, resolve, wordlist, bucket-probe) adalah alat
+# pendukung dan selalu aktif.
+TOOL_FASES = {
+    "subfinder":         ["subdomain"],
+    "amass":             ["subdomain"],
+    "github-subdomains": ["subdomain"],
+    "osint":             ["subdomain"],
+    "tlsx":              ["subdomain"],
+    "alterx":            ["subdomain"],
+    "dnsx":              ["subdomain", "dns"],
+    "httpx":             ["subdomain", "fingerprint"],
+    "dig":               ["dns"],
+    "whois":             ["dns"],
+    "naabu":             ["ports"],
+    "nmap":              ["ports"],
+    "wafw00f":           ["fingerprint"],
+    "katana":            ["urls"],
+    "gau":               ["urls"],
+    "waybackurls":       ["urls"],
+    "arjun":             ["params"],
+    "nuclei":            ["security"],
+    "subzy":             ["security"],
+    "ffuf":              ["dirbrute"],
+}
+
+# Sebutan lain yang sering dipakai user untuk tool di atas.
+TOOL_ALIASES = {
+    "crtsh": "osint", "crt.sh": "osint", "wayback": "waybackurls",
+    "github": "github-subdomains", "dig-axfr": "dig",
+}
+
 # ─── URL CATEGORIES ─────────────────────────────────────────────
 # Digunakan oleh modules/urls.py untuk klasifikasi multi-kategori.
 # Setiap kategori menghasilkan file tersendiri di output/urls/.

@@ -7,7 +7,7 @@ Fallback ke Nmap murni jika Naabu tidak terinstal.
 import os
 import re
 from core import guard
-from core.utils import info, warn, tool_available
+from core.utils import info, warn
 from config import TIMEOUTS, TOOLS
 
 
@@ -16,11 +16,13 @@ def run(target: str, target_dir: str):
     out = os.path.join(target_dir, "ports")
     t = TIMEOUTS["ports"]
 
-    nmap_available  = tool_available(TOOLS["nmap"])
-    naabu_available = tool_available(TOOLS["naabu"])
+    nmap_available  = guard.usable("nmap")
+    naabu_available = guard.usable("naabu")
 
     if not nmap_available and not naabu_available:
-        warn("nmap dan naabu tidak ditemukan, fase port scan dilewati")
+        absent = [t for t in ("nmap", "naabu") if guard.missing(t)]
+        if absent:
+            warn(f"{' dan '.join(absent)} tidak ditemukan, fase port scan dilewati")
         return
 
     nmap_out = os.path.join(out, "nmap_top1000.txt")
@@ -108,14 +110,15 @@ def run(target: str, target_dir: str):
                     ],
                     hosts=[target], timeout=t,
                 )
-        else:
+        elif guard.missing("nmap"):
             warn("nmap tidak ditemukan, detail deteksi service dilewati")
         
         return
 
     # ── ALUR 2: FALLBACK NMAP MURNI ───────────────────────────────
     if nmap_available:
-        warn("naabu tidak ditemukan, menggunakan fallback Nmap murni (lebih lambat)...")
+        if guard.missing("naabu"):
+            warn("naabu tidak ditemukan, menggunakan fallback Nmap murni (lebih lambat)...")
         # nmap top 1000 ports
         g.run_tool(
             "nmap",

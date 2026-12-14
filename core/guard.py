@@ -38,7 +38,7 @@ from contextlib import contextmanager
 from datetime import datetime
 from urllib.parse import urljoin, urlparse
 
-from config import DEFAULT_USER_AGENT, TOOLS
+from config import DEFAULT_USER_AGENT, TOOLS, TOOL_FASES, TOOL_ALIASES, FASE_LIST
 from core import utils
 from core.scope import _norm, url_regex
 
@@ -178,16 +178,82 @@ def _env_deny() -> set[str]:
     return {t.strip().lower() for t in raw.split(",") if t.strip()}
 
 
-_defaults = {"level": None, "deny_tools": None}
+_defaults = {"level": None, "deny_tools": None, "only_tools": None}
+
+_NOT_PICKED = "tidak dipilih"
 
 
-def set_defaults(level: str | None = None, deny_tools=None):
+def set_defaults(level: str | None = None, deny_tools=None, only_tools=None):
     """Dipanggil sekali dari CLI. None berarti ikut env (RECON_POLICY,
-    RECON_DENY_TOOLS)."""
+    RECON_DENY_TOOLS) / semua tool."""
     if level is not None and level not in LEVELS:
         raise ValueError(f"policy tidak dikenal: {level}")
     _defaults["level"] = level
     _defaults["deny_tools"] = None if deny_tools is None else {t.strip().lower() for t in deny_tools if t.strip()}
+    _defaults["only_tools"] = None if only_tools is None else set(only_tools)
+
+
+def parse_tools(names) -> tuple[list[str], list[str]]:
+    """Normalkan nama tool pilihan user. Return (dikenal, tidak_dikenal);
+    yang dikenal sudah di-alias dan urut sesuai TOOL_FASES."""
+    if isinstance(names, str):
+        names = re.split(r"[,\s]+", names)
+    known, unknown = set(), []
+    for n in names or []:
+        n = str(n).strip().lower()
+        if not n:
+            continue
+        n = TOOL_ALIASES.get(n, n)
+        if n in TOOL_FASES:
+            known.add(n)
+        elif n not in unknown:
+            unknown.append(n)
+    return [t for t in TOOL_FASES if t in known], unknown
+
+
+def fases_for_tools(tools) -> list[str]:
+    """Fase minimal untuk menjalankan tool terpilih. Tool yang hidup di beberapa
+    fase (httpx, dnsx) menumpang fase yang sudah terpilih tool lain; bila tidak
+    ada, dipakai fase utamanya."""
+    picked: set[str] = set()
+    multi = []
+    for t in tools:
+        fs = TOOL_FASES.get(t, [])
+        if len(fs) == 1:
+            picked.add(fs[0])
+        elif fs:
+            multi.append(fs)
+    for fs in multi:
+        if not picked.intersection(fs):
+            picked.add(fs[0])
+    return [f for f in FASE_LIST if f in picked]
+
+
+def plan(fases, tools) -> tuple[list[str], list[str] | None, list[str]]:
+    """Rencana run dari fase & tool pilihan user (CLI, TUI, atau intent AI).
+
+    Return (fases, tools, tool_tak_dikenal). tools None = semua tool. Bila user
+    memilih tool tanpa fase, fase diturunkan dari tool-nya. Bila semua tool yang
+    disebut tidak dikenal, tools berisi [] supaya pemanggil membatalkan run
+    alih-alih diam-diam menjalankan semua tool.
+    """
+    known, unknown = parse_tools(tools) if tools else ([], [])
+    fases = [f for f in (fases or []) if f in FASE_LIST]
+    if known:
+        return fases or fases_for_tools(known), known, unknown
+    if unknown:
+        return fases, [], unknown
+    return fases or list(FASE_LIST), None, []
+
+
+def usable(tool: str) -> bool:
+    """Tool dipilih untuk run ini DAN terinstall."""
+    return current().selected(tool) and utils.tool_available(TOOLS[tool])
+
+
+def missing(tool: str) -> bool:
+    """Tool dipilih tapi tidak terinstall, pemicu peringatan 'tidak ditemukan'."""
+    return current().selected(tool) and not utils.tool_available(TOOLS[tool])
 
 
 def unknown_tools(names) -> list[str]:
@@ -198,13 +264,15 @@ def unknown_tools(names) -> list[str]:
 
 class Guard:
     def __init__(self, target: str, target_dir: str | None = None, scope=None,
-                 level: str | None = None, deny_tools=None):
+                 level: str | None = None, deny_tools=None, only_tools=None):
         self.target     = target
         self.target_dir = target_dir
         self.scope      = scope
         self.level      = level or _defaults["level"] or _env_level()
         deny            = deny_tools if deny_tools is not None else _defaults["deny_tools"]
         self.deny_tools = set(deny) if deny is not None else _env_deny()
+        only            = only_tools if only_tools is not None else _defaults["only_tools"]
+        self.only_tools = set(only) if only is not None else None
         self.allowed    = 0
         self.denied     = 0
         self._lock      = threading.Lock()
@@ -212,10 +280,20 @@ class Guard:
         self._path      = os.path.join(target_dir, AUDIT_FILE) if target_dir else None
 
     # ── keputusan ────────────────────────────────────────────────
+    def selected(self, tool: str) -> bool:
+        """False bila user memilih tool tertentu dan tool ini tidak termasuk.
+        Alat pendukung (di luar TOOL_FASES) selalu dianggap terpilih."""
+        if self.only_tools is None:
+            return True
+        base = TOOL_ALIASES.get(tool, tool)
+        return base not in TOOL_FASES or base in self.only_tools
+
     def check_tool(self, tool: str) -> tuple[bool, str]:
         pol = TOOL_POLICY.get(tool)
         if pol is None:
             return False, f"tool '{tool}' tidak terdaftar di kebijakan"
+        if not self.selected(tool):
+            return False, _NOT_PICKED
         if tool in self.deny_tools:
             return False, f"tool '{tool}' dilarang (--deny-tools)"
         if LEVELS.index(pol[0]) > LEVELS.index(self.level):
@@ -264,6 +342,8 @@ class Guard:
         self.log("info", "guard", action, reason, **extra)
 
     def _warn_once(self, tool: str, reason: str):
+        if reason == _NOT_PICKED:   # pilihan user sendiri, cukup tercatat di audit
+            return
         key = (tool, reason)
         with self._lock:
             if key in self._warned:
@@ -630,11 +710,12 @@ def current() -> Guard:
 
 @contextmanager
 def session(target: str, target_dir: str | None = None, scope=None,
-            level: str | None = None, deny_tools=None):
+            level: str | None = None, deny_tools=None, only_tools=None):
     """Buka sesi guard untuk satu target. Thread worker yang dibuat di dalam
-    blok ini memakai sesi yang sama. Sesi bersarang memulihkan sesi luar."""
+    blok ini memakai sesi yang sama. Sesi bersarang memulihkan sesi luar.
+    `only_tools`: bila diisi, hanya tool itu (dari TOOL_FASES) yang dijalankan."""
     global _active
-    g = Guard(target, target_dir, scope, level, deny_tools)
+    g = Guard(target, target_dir, scope, level, deny_tools, only_tools)
     with _active_lock:
         prev, _active = _active, g
     try:

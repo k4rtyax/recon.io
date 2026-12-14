@@ -53,7 +53,7 @@ from datetime import datetime
 
 from rich.markup import escape
 from core.utils import info, warn, err, section, console, target_folder_name
-from config import FASE_LIST, DEFAULT_USER_AGENT, SECRET_PATTERNS
+from config import FASE_LIST, DEFAULT_USER_AGENT, SECRET_PATTERNS, TOOL_FASES
 from core.scope import Scope
 
 _PROVIDER   = os.environ.get("RECON_AI_PROVIDER", "gemini").strip().lower()
@@ -636,6 +636,7 @@ _SYS_CHAT = (
     "tanpa teks lain) dengan skema:\n"
     '{"action":"set_scope"|"run"|"answer"|"chat",'
     '"target":<domain atau null>,"fases":<array fase atau null>,'
+    '"tools":<array nama tool atau null>,'
     '"scope":<teks scope / path file atau null>,"program":<link program atau null>,'
     '"message":<teks untuk user>}\n'
     "- action=set_scope: user memberi scope (pola domain, atau path file .csv/.txt) "
@@ -656,6 +657,14 @@ _SYS_CHAT = (
     "sebutkan beberapa host paling menarik (mis. dev tools seperti bugzilla/phabricator, "
     "API, admin, auth) dengan alasan singkat lalu tanya mau mulai yang mana.\n"
     f"Fase valid: {', '.join(FASE_LIST)}. fases=null berarti semua fase.\n"
+    "Tool yang bisa dipilih (nama: fase): "
+    + "; ".join(f"{t}: {'/'.join(fs)}" for t, fs in TOOL_FASES.items()) + ".\n"
+    "Field tools: isi HANYA bila user menyebut tool tertentu (mis. 'subfinder sama "
+    "httpx aja' -> tools=[\"subfinder\",\"httpx\"]); tool lain tidak dijalankan. "
+    "Bila user tidak menyebut tool, tools=null (semua tool fase terpilih). Saat tools "
+    "diisi, fases cukup fase tempat tool itu berada (tool di beberapa fase cukup satu "
+    "fase yang relevan, mis. subfinder+httpx -> [\"subdomain\"]), kecuali user minta fase lain. "
+    "Jangan menambah tool yang tidak disebut user.\n"
     "Strategi scope (hanya bila scope aktif): jika scope berisi wildcard (*.domain), boleh enumerate root lalu "
     "filter ke scope. Jika scope hanya daftar host spesifik (tanpa wildcard), jangan "
     "sarankan fase 'subdomain', recon tiap host langsung (fase web: urls, js, ports, "
@@ -696,7 +705,7 @@ def intent(user: str, history: list[str] | None = None, ctx: str = "") -> dict |
     return _parse_intent(raw) or {"action": "chat", "message": raw}
 
 
-def _execute_run(target, fases, scope, output_dir):
+def _execute_run(target, fases, scope, output_dir, tools=None):
     """Konfirmasi -> jalankan recon. Scope opsional: kalau ada, dipakai sebagai filter.
     Return (target, target_dir) bila jalan; None bila out-of-scope / dibatalkan."""
     target = _clean_target(target or "")
@@ -711,15 +720,26 @@ def _execute_run(target, fases, scope, output_dir):
             console.print(f"[bold red][AI][/bold red] {escape(target)} di luar scope ({escape(reason)}). Tidak dijalankan.")
             return None
 
-    fases = [f for f in (fases or []) if f in FASE_LIST] or list(FASE_LIST)
+    from core import guard
+    fases, tools, unknown = guard.plan(fases, tools)
+    if unknown:
+        warn(f"tool tidak dikenal, diabaikan: {', '.join(unknown)}")
+    if tools == []:
+        console.print("[bold green][AI][/bold green] Tidak ada tool yang dikenal, tidak dijalankan. "
+                      f"Tool tersedia: {', '.join(TOOL_FASES)}")
+        return None
     if scope is not None and "subdomain" in fases and not scope.is_wildcard_match(target):
         fases = [f for f in fases if f != "subdomain"]
         info(f"{target}: host spesifik (scope non-wildcard), fase subdomain dilewati")
+        if not fases:
+            console.print("[bold green][AI][/bold green] Tidak ada fase tersisa untuk tool itu, tidak dijalankan.")
+            return None
 
     # ── konfirmasi sebelum menjalankan ───────────────────────────
     console.print(
         f"\n[bold]rencana:[/bold] target=[cyan]{target}[/cyan]  "
         f"fase=[cyan]{', '.join(fases)}[/cyan]  output=[cyan]{output_dir}[/cyan]"
+        + (f"  tool=[cyan]{', '.join(tools)}[/cyan]" if tools else "")
     )
     if scope is not None:
         console.print(f"[green][scope] in-scope ({escape(reason)})[/green]")
@@ -730,7 +750,8 @@ def _execute_run(target, fases, scope, output_dir):
 
     from core.runner import run_target
     try:
-        ran_dir = run_target(target=target, output_dir=output_dir, fases=fases, scope=scope)
+        ran_dir = run_target(target=target, output_dir=output_dir, fases=fases, scope=scope,
+                             only_tools=tools)
     except KeyboardInterrupt:
         console.print()
         warn("recon dihentikan (Ctrl+C)")
@@ -877,7 +898,8 @@ def chat_session(output_dir: str):
             new_target = _clean_target(intent.get("target") or "")
             if new_target and new_target != cur_target:
                 cur_dir = None  # clear report lama saat ganti target
-            res = _execute_run(intent.get("target"), intent.get("fases"), scope, output_dir)
+            res = _execute_run(intent.get("target"), intent.get("fases"), scope, output_dir,
+                               tools=intent.get("tools"))
             if res:
                 cur_target, cur_dir = res
 

@@ -13,7 +13,7 @@ import string
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from core import guard
-from core.utils import info, warn, tool_available, read_lines, write_lines
+from core.utils import info, warn, read_lines, write_lines
 from config import TIMEOUTS, TOOLS
 
 
@@ -109,17 +109,17 @@ def run(target: str, target_dir: str):
 
     # ── 1a. subfinder (Pencarian Pasif) ──────────────────────────
     sf_out = os.path.join(out, "subfinder.txt")
-    if tool_available(TOOLS["subfinder"]):
+    if guard.usable("subfinder"):
         g.run_tool("subfinder", [TOOLS["subfinder"], "-d", target, "-silent", "-o", sf_out],
                    hosts=[target], timeout=t)
         info("subfinder selesai")
-    else:
+    elif guard.missing("subfinder"):
         warn("subfinder tidak ditemukan, subdomain enumeration dilewati")
         return
 
     # ── 1b. amass (Pasif) ────────────────────────────────────────
     amass_out = os.path.join(out, "amass.txt")
-    if tool_available(TOOLS["amass"]):
+    if guard.usable("amass"):
         major = _amass_major_version(target)
         if major is not None and major >= 5:
             warn(f"amass v{major} memakai arsitektur engine (bukan one-shot), dilewati, passive enum dicover subfinder")
@@ -129,7 +129,7 @@ def run(target: str, target_dir: str):
                 hosts=[target], timeout=min(t, 180),
             )
             info("amass selesai")
-    else:
+    elif guard.missing("amass"):
         warn("amass tidak ditemukan, passive enum tambahan dilewati")
 
     # ── 1c. OSINT pasif (crt.sh + API provider) ──────────────────
@@ -146,8 +146,10 @@ def run(target: str, target_dir: str):
     # ── 1d. github-subdomains (source-code mining) ───────────────
     gh_out   = os.path.join(out, "github_subdomains.txt")
     gh_token = os.environ.get("GITHUB_TOKEN", "")
-    if not tool_available(TOOLS["github-subdomains"]):
+    if guard.missing("github-subdomains"):
         warn("github-subdomains tidak ditemukan, source-code mining dilewati")
+    elif not g.selected("github-subdomains"):
+        pass
     elif not gh_token:
         warn("GITHUB_TOKEN belum diset, github-subdomains dilewati")
     else:
@@ -171,9 +173,9 @@ def run(target: str, target_dir: str):
     write_lines(passive_file, passive)
 
     tlsx_out = os.path.join(out, "tlsx_san.txt")
-    if not tool_available(TOOLS["tlsx"]):
+    if guard.missing("tlsx"):
         warn("tlsx tidak ditemukan, SAN scraping dilewati")
-    elif passive:
+    elif passive and g.selected("tlsx"):
         tlsx_json = os.path.join(out, "tlsx.json")
         g.run_tool(
             "tlsx",
@@ -187,8 +189,8 @@ def run(target: str, target_dir: str):
         info(f"tlsx selesai, SAN in-scope: {len(san_hosts)}")
 
     # ── 2. alterx & dnsx (Permutasi & Resolusi DNS) ──────────────
-    alterx_available = tool_available(TOOLS["alterx"])
-    dnsx_available   = tool_available(TOOLS["dnsx"])
+    alterx_available = guard.usable("alterx")
+    dnsx_available   = guard.usable("dnsx")
     resolved_file = os.path.join(out, "resolved_permutations.txt")
 
     if alterx_available and dnsx_available:
@@ -209,9 +211,9 @@ def run(target: str, target_dir: str):
             )
             info("dnsx selesai")
     else:
-        if not alterx_available:
+        if guard.missing("alterx"):
             warn("alterx tidak ditemukan, melewati tahap permutasi")
-        if not dnsx_available:
+        if guard.missing("dnsx"):
             warn("dnsx tidak ditemukan, melewati tahap resolusi DNS aktif")
 
     # ── 3. Penggabungan & Deduplikasi ──────────────────────────────
@@ -248,7 +250,7 @@ def run(target: str, target_dir: str):
     info(f"total subdomain (pasif + permutasi): {len(subdomains)}")
 
     # ── 4. httpx (Cek Keaktifan Web) ───────────────────────────────
-    if tool_available(TOOLS["httpx"]) and os.path.exists(all_file):
+    if guard.usable("httpx") and os.path.exists(all_file):
         httpx_json = os.path.join(out, "httpx_alive.json")
         alive_info = os.path.join(out, "alive_subdomains_info.txt")
         g.run_tool(
@@ -328,5 +330,5 @@ def run(target: str, target_dir: str):
         write_lines(alive_file, clean_domains)
         write_lines(alive_info, info_lines)
         info(f"httpx probe selesai, alive: {len(clean_domains)}")
-    else:
+    elif guard.missing("httpx"):
         warn("httpx tidak ditemukan, alive check dilewati")

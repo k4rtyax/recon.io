@@ -172,7 +172,9 @@ def tools(monkeypatch):
     from core import utils
     fake = FakeTools()
     monkeypatch.setattr(utils, "run", fake)
-    # modul mengimpor tool_available per nama, jadi ditambal di tiap modul
+    # guard.usable()/missing() memanggil utils.tool_available saat dipakai
+    monkeypatch.setattr(utils, "tool_available", lambda n: True)
+    # modul yang masih mengimpor tool_available per nama ditambal di tiap modul
     import importlib
     for name in ("subdomain", "dns", "ports", "fingerprint", "urls", "js",
                  "params", "security", "dirbrute", "api", "buckets", "verify"):
