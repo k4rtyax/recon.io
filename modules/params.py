@@ -6,11 +6,13 @@ Input: idor_hint, exposed_tool, params_urls, ssrf_prone, path_traversal (dari fa
 
 import os
 import json
-from core.utils import info, warn, run as exec_cmd, tool_available, read_lines, write_lines
+from core import guard
+from core.utils import info, warn, tool_available, read_lines, write_lines
 from config import TIMEOUTS, TOOLS, DEFAULT_USER_AGENT
 
 
 def run(target: str, target_dir: str):
+    g        = guard.current()
     out      = os.path.join(target_dir, "params")
     urls_dir = os.path.join(target_dir, "urls")
     t        = TIMEOUTS["params"]
@@ -33,8 +35,10 @@ def run(target: str, target_dir: str):
         if os.path.exists(f):
             endpoints += read_lines(f)
 
-    # Deduplikasi & batasi jumlah endpoint
-    endpoints = list(dict.fromkeys(e for e in endpoints if e.strip()))[:100]
+    # Deduplikasi, buang yang di luar scope (URL historis bisa menunjuk host
+    # pihak ketiga), lalu batasi jumlah endpoint
+    endpoints = list(dict.fromkeys(e for e in endpoints if e.strip()))
+    endpoints = g.filter(endpoints, action="filter:params")[:100]
 
     if not endpoints:
         warn("tidak ada endpoint untuk di-scan parameter discovery")
@@ -48,7 +52,8 @@ def run(target: str, target_dir: str):
     write_lines(endpoints_input, endpoints)
 
     arjun_out = os.path.join(out, "arjun_results.json")
-    code, stdout, stderr = exec_cmd(
+    code, stdout, stderr = g.run_tool(
+        "arjun",
         [
             TOOLS["arjun"],
             "-i", endpoints_input,
@@ -57,7 +62,7 @@ def run(target: str, target_dir: str):
             "--headers", f"User-Agent: {DEFAULT_USER_AGENT}",
             "-q",
         ],
-        timeout=t,
+        list_file=endpoints_input, timeout=t,
     )
 
     # Parse hasil JSON arjun

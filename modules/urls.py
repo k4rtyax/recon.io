@@ -7,11 +7,13 @@ Output dikategorikan: ssrf_prone, idor_hint, old_version, exposed_tool, path_tra
 import os
 import re
 from urllib.parse import urlparse, parse_qs
-from core.utils import info, warn, run as exec_cmd, tool_available, read_lines, write_lines, get_working_url
+from core import guard
+from core.utils import info, warn, tool_available, read_lines, write_lines, get_working_url
 from config import URL_CATEGORIES, TIMEOUTS, TOOLS
 
 
 def run(target: str, target_dir: str):
+    g        = guard.current()
     out      = os.path.join(target_dir, "urls")
     all_file = os.path.join(out, "all_urls.txt")
     t        = TIMEOUTS["urls"]
@@ -22,9 +24,11 @@ def run(target: str, target_dir: str):
     if tool_available(TOOLS["katana"]):
         kat_out = os.path.join(out, "katana.txt")
         url = get_working_url(target)
-        exec_cmd(
-            [TOOLS["katana"], "-u", url, "-silent", "-jc", "-o", kat_out],
-            timeout=t,
+        # -cs/-cos: crawler dibatasi ke pola scope (bawaan katana: root domain)
+        g.run_tool(
+            "katana",
+            [TOOLS["katana"], "-u", url, "-silent", "-jc", *g.crawl_scope_args(), "-o", kat_out],
+            hosts=[url], timeout=t,
         )
         if os.path.exists(kat_out):
             all_urls += read_lines(kat_out)
@@ -35,16 +39,15 @@ def run(target: str, target_dir: str):
     # ── 2. gau / waybackurls (URL historis) ───────────────────────
     if tool_available(TOOLS["gau"]):
         gau_out = os.path.join(out, "gau.txt")
-        exec_cmd([TOOLS["gau"], target, "--o", gau_out], timeout=t)
+        g.run_tool("gau", [TOOLS["gau"], target, "--o", gau_out], hosts=[target], timeout=t)
         if os.path.exists(gau_out):
             all_urls += read_lines(gau_out)
         info("gau selesai")
     elif tool_available(TOOLS["waybackurls"]):
         wb_out = os.path.join(out, "waybackurls.txt")
-        code, stdout, _ = exec_cmd(
-            [TOOLS["waybackurls"]],
-            timeout=t,
-            input_data=target + "\n",
+        code, stdout, _ = g.run_tool(
+            "waybackurls", [TOOLS["waybackurls"]],
+            hosts=[target], timeout=t, input_data=target + "\n",
         )
         if stdout.strip():
             write_lines(wb_out, stdout.splitlines())
@@ -62,7 +65,7 @@ def run(target: str, target_dir: str):
     write_lines(all_file, all_urls)
     info(f"total URLs (setelah dedup): {len(all_urls)}")
 
-    # ── 4. filter lama: berparameter & sensitif ───────────────────
+    # ── 4. filter: berparameter & sensitif ────────────────────────
     params_file = os.path.join(out, "params_urls.txt")
     params = [u for u in all_urls if "?" in u and "=" in u]
     write_lines(params_file, params)

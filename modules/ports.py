@@ -6,11 +6,13 @@ Fallback ke Nmap murni jika Naabu tidak terinstal.
 
 import os
 import re
-from core.utils import info, warn, run as exec_cmd, tool_available
+from core import guard
+from core.utils import info, warn, tool_available
 from config import TIMEOUTS, TOOLS
 
 
 def run(target: str, target_dir: str):
+    g = guard.current()
     out = os.path.join(target_dir, "ports")
     t = TIMEOUTS["ports"]
 
@@ -31,13 +33,14 @@ def run(target: str, target_dir: str):
         naabu_out = os.path.join(out, "naabu.txt")
         
         # Jalankan naabu (top 1000 ports)
-        exec_cmd(
+        g.run_tool(
+            "naabu",
             [
                 TOOLS["naabu"], "-host", target,
                 "-top-ports", "1000", "-silent",
                 "-o", naabu_out
             ],
-            timeout=t
+            hosts=[target], timeout=t,
         )
         
         # Parse port yang terbuka
@@ -75,14 +78,15 @@ def run(target: str, target_dir: str):
         if nmap_available:
             ports_str = ",".join(ports)
             info("menjalankan Nmap service detection pada port yang terbuka...")
-            exec_cmd(
+            g.run_tool(
+                "nmap",
                 [
                     TOOLS["nmap"], "-sV", "--open",
                     "-p", ports_str, "-T4",
                     "-oN", nmap_out,
                     target,
                 ],
-                timeout=t,
+                hosts=[target], timeout=t,
             )
             
             # Ekstrak data service ke open_ports.txt
@@ -93,7 +97,8 @@ def run(target: str, target_dir: str):
             open_http_ports = [p for p in ports if p in http_candidate_ports]
             if open_http_ports:
                 info(f"menjalankan Nmap HTTP scripts pada port: {', '.join(open_http_ports)}...")
-                exec_cmd(
+                g.run_tool(
+                    "nmap",
                     [
                         TOOLS["nmap"], "-sV", "--open",
                         "-p", ",".join(open_http_ports),
@@ -101,7 +106,7 @@ def run(target: str, target_dir: str):
                         "-oN", nmap_http,
                         target,
                     ],
-                    timeout=t,
+                    hosts=[target], timeout=t,
                 )
         else:
             warn("nmap tidak ditemukan, detail deteksi service dilewati")
@@ -112,14 +117,15 @@ def run(target: str, target_dir: str):
     if nmap_available:
         warn("naabu tidak ditemukan, menggunakan fallback Nmap murni (lebih lambat)...")
         # nmap top 1000 ports
-        exec_cmd(
+        g.run_tool(
+            "nmap",
             [
                 TOOLS["nmap"], "-sV", "--open",
                 "-T4", "--top-ports", "1000",
                 "-oN", nmap_out,
                 target,
             ],
-            timeout=t,
+            hosts=[target], timeout=t,
         )
         info("nmap top-1000 selesai")
 
@@ -138,7 +144,8 @@ def run(target: str, target_dir: str):
         open_http_ports = [p for p in ports if p in http_candidate_ports]
         if open_http_ports:
             info(f"menjalankan Nmap HTTP scripts pada port: {', '.join(open_http_ports)}...")
-            exec_cmd(
+            g.run_tool(
+                "nmap",
                 [
                     TOOLS["nmap"], "-sV", "--open",
                     "-p", ",".join(open_http_ports),
@@ -146,7 +153,7 @@ def run(target: str, target_dir: str):
                     "-oN", nmap_http,
                     target,
                 ],
-                timeout=t,
+                hosts=[target], timeout=t,
             )
             info("nmap http scan selesai")
         else:

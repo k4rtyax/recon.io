@@ -108,6 +108,55 @@ def parse_args():
         ),
     )
     parser.add_argument(
+        "--policy",
+        choices=["passive", "active", "intrusive"],
+        default=None,
+        help=(
+            "batas kelas tool yang boleh jalan (default: intrusive, atau RECON_POLICY).\n"
+            "passive   : hanya sumber pihak ketiga, tidak ada paket ke target\n"
+            "active    : + request wajar ke target (httpx, curl, katana, tlsx)\n"
+            "intrusive : + scan & brute force (nmap, naabu, ffuf, arjun, nuclei)"
+        ),
+    )
+    parser.add_argument(
+        "--deny-tools",
+        metavar="TOOL",
+        dest="deny_tools",
+        default=None,
+        help=(
+            "tool yang dilarang jalan, pisahkan dengan koma (atau RECON_DENY_TOOLS).\n"
+            "contoh: --deny-tools nmap,naabu,ffuf  (program melarang port scan / brute force)"
+        ),
+    )
+    parser.add_argument(
+        "--validate",
+        action="store_true",
+        help=(
+            "setelah recon, validasi kandidat temuan dengan cek deterministik\n"
+            "(CORS origin acak, CNAME takeover, isi bucket, soft-404, masa berlaku JWT,\n"
+            "pantulan parameter). hanya GET/HEAD/DNS ke host in-scope, tanpa AI.\n"
+            "dengan --findings: validasi run terakhir tanpa recon ulang"
+        ),
+    )
+    parser.add_argument(
+        "--findings",
+        action="store_true",
+        help=(
+            "tampilkan triase temuan run terakhir target (-d/-s) tanpa recon ulang:\n"
+            "mana yang siap, butuh bukti, ditahan (kemungkinan informative), duplikat"
+        ),
+    )
+    parser.add_argument(
+        "--mark",
+        metavar="ID=STATUS",
+        action="append",
+        help=(
+            "tandai temuan lewat ID-nya (lihat --findings), bisa diulang.\n"
+            "status: dilaporkan, diabaikan, baru. catatan opsional setelah ':'\n"
+            "contoh: -d example.com --mark 3fa9c1=dilaporkan:H1-123456"
+        ),
+    )
+    parser.add_argument(
         "--resume",
         action="store_true",
         help=(
@@ -191,12 +240,27 @@ def parse_args():
             parser.error("--tui hanya menerima satu target (-d/-s), bukan -f")
         unsupported = [flag for flag, on in (
             ("--recon-subs", args.recon_subs), ("--verify", args.verify),
+            ("--validate", args.validate),
             ("--diff", args.diff), ("--notify", args.notify),
         ) if on]
         if unsupported:
             parser.error(f"{', '.join(unsupported)} belum didukung di --tui")
     if args.menu and not args.scope:
         parser.error("--menu butuh --scope")
+    if (args.findings or args.mark) and not (args.domain or args.subdomain):
+        parser.error("--findings dan --mark butuh satu target (-d/-s)")
+    if (args.findings or args.mark) and args.tui:
+        parser.error("--findings dan --mark tidak bisa digabung dengan --tui")
+
+    from core import guard
+    deny = None
+    if args.deny_tools is not None:
+        deny = [t.strip().lower() for t in args.deny_tools.split(",") if t.strip()]
+        unknown = guard.unknown_tools(deny)
+        if unknown:
+            parser.error(f"--deny-tools: tool tidak dikenal: {', '.join(unknown)}\n"
+                         f"tersedia: {', '.join(sorted(guard.TOOL_POLICY))}")
+    guard.set_defaults(args.policy, deny)
     return args, parser
 
 
@@ -214,6 +278,12 @@ contoh penggunaan:
   python recon.py -d example.com --fase api,buckets
   python recon.py -d example.com --resume
   python recon.py -d example.com --diff --notify
+  python recon.py -d example.com --scope scope.txt --policy active
+  python recon.py -d example.com --deny-tools nmap,naabu,ffuf
+  python recon.py -d example.com --validate
+  python recon.py -d example.com --findings
+  python recon.py -d example.com --findings --validate
+  python recon.py -d example.com --mark 3fa9c1=dilaporkan:H1-123456
   python recon.py --menu --scope scope.csv
   python recon.py --chat
   python recon.py --tui
@@ -299,7 +369,7 @@ def _find_alive_subs(output_dir: str, target: str, target_dir: str | None = None
     """Baca alive_subdomains.txt dari folder run subdomain yang baru saja jalan.
 
     `target_dir` adalah folder yang DIKEMBALIKAN run_target; pakai itu dan jangan
-    hitung ulang dari datetime.now() (G1): recon panjang bisa melewati tengah
+    hitung ulang dari datetime.now(): recon panjang bisa melewati tengah
     malam dan --resume bisa memakai folder bertanggal lampau. Bila tidak diberi,
     cari folder run terakhir yang benar-benar ada, bukan tanggal hari ini.
     """
@@ -480,7 +550,9 @@ def _setup_ai_wizard():
     groq_key  = _read_val("GROQ_API_KEY")
     or_key    = _read_val("OPENROUTER_API_KEY")
 
-    if provider == "gemini" and gem_key:
+    if provider == "claude":
+        current = f"Claude Code ({_read_val('RECON_AI_MODEL') or 'claude-sonnet-5'})"
+    elif provider == "gemini" and gem_key:
         current = "Gemini"
     elif "groq.com" in base_url and groq_key:
         current = "Groq"
@@ -500,10 +572,11 @@ def _setup_ai_wizard():
     console.print("    [bold]4)[/bold] Ollama      (lokal, tanpa key)")
     console.print("    [bold]5)[/bold] Provider lain  (OpenAI, Mistral, Together.ai, ...)")
     console.print("    [bold]6)[/bold] Nonaktifkan AI")
-    console.print("    [bold]7)[/bold] Batal\n")
+    console.print("    [bold]7)[/bold] Batal")
+    console.print("    [bold]8)[/bold] Claude Code (claude.exe, login akun claude.ai, tanpa API key)\n")
 
     try:
-        choice = console.input("  Pilih [1-7] (default: 7): ").strip() or "7"
+        choice = console.input("  Pilih [1-8] (default: 7): ").strip() or "7"
     except (EOFError, KeyboardInterrupt):
         console.print()
         return
@@ -674,9 +747,41 @@ def _setup_ai_wizard():
             _comment_val("RECON_AI_KEY")
         info(f"{pname} dikonfigurasi")
 
+    elif choice == "8":
+        import core.ai as ai
+        exe = ai.claude_path()
+        if exe:
+            info(f"claude.exe ditemukan: {exe}")
+        else:
+            warn("claude.exe tidak ditemukan di PATH maupun ~/.local/bin")
+        try:
+            custom = console.input(f"  path claude.exe (default: {exe or '-'}): ").strip().strip("'\"")
+            model  = console.input("  MODEL (default: claude-sonnet-5): ").strip() or "claude-sonnet-5"
+        except (EOFError, KeyboardInterrupt):
+            console.print()
+            return
+        exe = custom or exe
+        if not exe or not os.path.isfile(exe):
+            err(f"claude.exe tidak ada: {exe or '-'}")
+            return
+        os.environ["RECON_CLAUDE_PATH"] = exe
+        ok, msg = ai._claude_auth()
+        if not ok:
+            err(f"gagal: {msg}")
+            if not _ask_save_anyway():
+                return
+        for k in ("GEMINI_API_KEY", "GOOGLE_API_KEY", "GROQ_API_KEY", "OPENROUTER_API_KEY",
+                  "RECON_AI_BASE_URL", "RECON_AI_KEY"):
+            _comment_val(k)
+        _set_val("RECON_AI_PROVIDER", "claude")
+        _set_val("RECON_AI_MODEL", model)
+        _set_val("RECON_CLAUDE_PATH", exe)
+        info(f"Claude Code dikonfigurasi ({model})")
+
     elif choice == "6":
         for k in ("GEMINI_API_KEY", "GOOGLE_API_KEY", "GROQ_API_KEY", "OPENROUTER_API_KEY",
-                  "RECON_AI_PROVIDER", "RECON_AI_BASE_URL", "RECON_AI_MODEL", "RECON_AI_KEY"):
+                  "RECON_AI_PROVIDER", "RECON_AI_BASE_URL", "RECON_AI_MODEL", "RECON_AI_KEY",
+                  "RECON_CLAUDE_PATH"):
             _comment_val(k)
         info("AI dinonaktifkan")
 
@@ -691,7 +796,7 @@ def _setup_ai_wizard():
 def _pick_fases(args) -> list[str]:
     """Daftar fase dari --fase / -A / default. Keluar bila ada fase tidak dikenal.
 
-    G4: bila --fase hanya berisi pemisah (mis. ',') sehingga kosong setelah
+    Bila --fase hanya berisi pemisah (mis. ',') sehingga kosong setelah
     diparse, itu dianggap error: keluar dengan kode non-zero, bukan diam-diam
     menjalankan nol fase lalu exit 0.
     """
@@ -760,10 +865,72 @@ def _run_verify(target: str, target_dir: str | None, scope) -> None:
         err(f"verifikasi gagal untuk {target}: {exc}")
 
 
+def _findings_cmd(args) -> int:
+    """--mark dan --findings: kelola dan tampilkan triase tanpa menjalankan recon."""
+    from core import findings
+    target = _clean_target(args.domain or args.subdomain)
+
+    for item in args.mark or []:
+        ident, sep, rest = item.partition("=")
+        status, _, note = rest.partition(":")
+        if not sep or not ident.strip() or not status.strip():
+            err(f"--mark {item!r}: format harus ID=STATUS[:catatan]")
+            return 1
+        ledger = findings.Ledger(target, args.output)
+        try:
+            full = ledger.mark(ident, status.strip().lower(), note.strip())
+        except (KeyError, ValueError) as exc:
+            err(str(exc.args[0]) if exc.args else str(exc))
+            return 1
+        ledger.save()
+        info(f"temuan {full} ditandai {status.strip().lower()}")
+
+    if not args.findings:
+        return 0
+
+    # resume=True: ambil folder run terakhir yang ada, tanpa membuat folder baru
+    target_dir = _resolve_target_dir(target, args.output, resume=True)
+    if not os.path.isdir(target_dir):
+        err(f"belum ada run untuk {target} di {args.output}, jalankan recon dulu")
+        return 1
+    if args.validate:
+        scope = _load_scope(args.scope) if args.scope else None
+        _run_validate(target, target_dir, args.output, scope)
+    found = findings.process(target, target_dir, args.output, record=False)
+    section(f"triase temuan, {target}")
+    console.print(findings.render_md(found, target), markup=False, highlight=False)
+    info(f"sumber: {target_dir}")
+    return 0
+
+
+def _run_validate(target: str, target_dir: str | None, output_dir: str, scope) -> None:
+    """Validasi bukti untuk satu target yang sudah di-recon."""
+    if not target_dir:
+        warn(f"validasi dilewati untuk {target}: folder recon tidak diketahui")
+        return
+    from core import validate
+    try:
+        validate.run_validate(target, target_dir, output_dir, scope)
+    except KeyboardInterrupt:
+        console.print()
+        warn("validasi dihentikan (Ctrl+C)")
+    except Exception as exc:
+        err(f"validasi gagal untuk {target}: {exc}")
+
+
 def _summary_text(target: str, target_dir: str) -> str:
     from core.report import Report
     s = Report(target, target_dir).get_stats()
-    return "\n".join([
+    triase = ""
+    try:
+        import json
+        with open(os.path.join(target_dir, "report", "findings.json"), encoding="utf-8") as f:
+            c = json.load(f)["summary"]
+        triase = (f"triase          : {c['siap']} siap, {c['butuh-bukti']} butuh bukti, "
+                  f"{c['ditahan']} ditahan, {c['duplikat']} duplikat ({c['baru']} baru)")
+    except (OSError, ValueError, KeyError):
+        pass
+    return "\n".join(([triase] if triase else []) + [
         f"subdomain aktif : {s['alive_sub']}",
         f"open ports      : {s['open_ports']}",
         f"potential secret: {s['secrets']}",
@@ -877,6 +1044,10 @@ def main():
         ai.chat_session(args.output)
         sys.exit(0)
 
+    # ── triase temuan tanpa recon ulang ──────────────────────────
+    if args.findings or args.mark:
+        sys.exit(_findings_cmd(args))
+
     # ── tanpa target: tampilkan help ─────────────────────────────
     if not (args.domain or args.subdomain or args.file):
         console.print()
@@ -926,9 +1097,15 @@ def main():
             console.print()
             warn("dihentikan oleh pengguna (Ctrl+C)")
             sys.exit(0)
+        except PermissionError as exc:
+            # GuardDenied: root domain sendiri di luar scope (scope berisi daftar
+            # host spesifik, tanpa wildcard), jadi enumerasinya tidak sah
+            err(str(exc))
+            info("scope tanpa wildcard: recon tiap host langsung dengan -s atau --menu")
+            sys.exit(1)
 
-        # step 2: load subdomain aktif dari folder yang DIKEMBALIKAN run_target
-        # (jangan hitung ulang tanggal — G1)
+        # step 2: load subdomain aktif dari folder yang DIKEMBALIKAN run_target,
+        # tanggalnya tidak dihitung ulang
         alive_subs = _find_alive_subs(args.output, root, root_dir)
         if not alive_subs:
             warn("tidak ada subdomain aktif ditemukan, recon-subs berhenti")
@@ -956,7 +1133,7 @@ def main():
             section(f"[{i}/{total_subs}] {sub}")
             try:
                 sub_dir = run_target(target=sub, output_dir=args.output, fases=sub_fases,
-                                     resume=args.resume)
+                                     resume=args.resume, scope=scope)
             except KeyboardInterrupt:
                 console.print()
                 warn("dihentikan oleh pengguna (Ctrl+C)")
@@ -967,6 +1144,8 @@ def main():
 
             if args.verify:
                 _run_verify(sub, sub_dir, scope)
+            if args.validate:
+                _run_validate(sub, sub_dir, args.output, scope)
 
             _post_run(sub, sub_dir, args.output, args.diff, args.notify)
 
@@ -1006,6 +1185,8 @@ def main():
         ran_ok = True
         if args.verify:
             _run_verify(target, target_dir, scope)
+        if args.validate:
+            _run_validate(target, target_dir, args.output, scope)
 
         _post_run(target, target_dir, args.output, args.diff, args.notify)
 

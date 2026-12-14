@@ -188,6 +188,13 @@ SECRET_PATTERNS = [
     r"eyJ[a-zA-Z0-9_-]{10,}\.eyJ[a-zA-Z0-9_-]{10,}\.[a-zA-Z0-9_-]{10,}",
 ]
 
+# Label tiap pola di atas, urutan harus sama (dijaga tests/test_findings.py).
+# Dipakai core/findings.py untuk mengelompokkan temuan secret.
+SECRET_LABELS = [
+    "api_key", "secret_key", "password", "aws_access_key_id", "github_token",
+    "sk_key", "slack_token", "gitlab_token", "private_key", "jwt",
+]
+
 # ─── PLACEHOLDER MARKERS ────────────────────────────────────────
 # Jika hasil match secret mengandung salah satu substring ini, anggap
 # placeholder/dummy (bukan credential asli) dan buang. Substring dipilih

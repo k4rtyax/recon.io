@@ -4,7 +4,8 @@ Menggunakan whois dan dig.
 """
 
 import os
-from core.utils import info, warn, run as exec_cmd, tool_available, read_lines, write_lines
+from core import guard
+from core.utils import info, warn, tool_available, read_lines, write_lines
 from core.scope import _norm
 from config import TIMEOUTS, TOOLS
 
@@ -19,10 +20,9 @@ _AXFR_RECORD_TYPES = {
 def _axfr_has_records(stdout: str) -> bool:
     """True hanya bila output dig benar-benar berisi record zona.
 
-    Sebelumnya sukses dinilai dari `"Transfer failed" not in stdout`, sehingga
-    error dig lain (communications error, connection timed out, REFUSED) ikut
-    ditulis ke zone_transfer.txt seolah AXFR berhasil. Di sini di-whitelist:
-    cari baris record (token class `IN` + tipe record), abaikan komentar `;`.
+    Error dig apa pun (Transfer failed, communications error, connection timed
+    out, REFUSED) dianggap gagal. Yang dihitung hanya baris record (token class
+    `IN` + tipe record); komentar `;` diabaikan.
     """
     if not stdout:
         return False
@@ -38,6 +38,7 @@ def _axfr_has_records(stdout: str) -> bool:
 
 
 def run(target: str, target_dir: str):
+    g = guard.current()
     out = os.path.join(target_dir, "dns")
     t = TIMEOUTS["dns"]
 
@@ -47,7 +48,7 @@ def run(target: str, target_dir: str):
 
     # ── whois ────────────────────────────────────────────────────
     if tool_available(TOOLS["whois"]):
-        code, stdout, _ = exec_cmd([TOOLS["whois"], target], timeout=t)
+        code, stdout, _ = g.run_tool("whois", [TOOLS["whois"], target], hosts=[target], timeout=t)
         if stdout:
             with open(os.path.join(out, "whois.txt"), "w", encoding="utf-8") as f:
                 f.write(stdout)
@@ -66,19 +67,22 @@ def run(target: str, target_dir: str):
             host = _norm(line)
             if host:
                 clean_hosts.append(host)
-                
+    # file alive bisa berasal dari run lama tanpa scope: saring ulang
+    clean_hosts = g.filter(clean_hosts, action="filter:dns")
+
     if clean_hosts and tool_available(TOOLS["dnsx"]):
         info("menjalankan dnsx untuk resolusi DNS massal subdomain...")
         temp_dns_file = os.path.join(out, "temp_dns_targets.txt")
         write_lines(temp_dns_file, clean_hosts)
         
-        exec_cmd(
+        g.run_tool(
+            "dnsx",
             [
                 TOOLS["dnsx"], "-l", temp_dns_file,
                 "-recon", "-resp", "-nc", "-silent",
                 "-o", records_file
             ],
-            timeout=t
+            list_file=temp_dns_file, timeout=t,
         )
         
         if os.path.exists(temp_dns_file):
@@ -89,7 +93,8 @@ def run(target: str, target_dir: str):
         all_records = []
 
         for rtype in record_types:
-            code, stdout, _ = exec_cmd([TOOLS["dig"], "+short", target, rtype], timeout=t)
+            code, stdout, _ = g.run_tool("dig", [TOOLS["dig"], "+short", target, rtype],
+                                         hosts=[target], timeout=t)
             if stdout.strip():
                 all_records.append(f"--- {rtype} ---")
                 all_records.append(stdout.strip())
@@ -101,13 +106,15 @@ def run(target: str, target_dir: str):
 
     # ── zone transfer attempt ─────────────────────────────────────
     # ambil nameserver dulu
-    _, ns_out, _ = exec_cmd([TOOLS["dig"], "+short", target, "NS"], timeout=t)
+    _, ns_out, _ = g.run_tool("dig", [TOOLS["dig"], "+short", target, "NS"], hosts=[target], timeout=t)
     ns_list = [ns.strip().rstrip(".") for ns in ns_out.splitlines() if ns.strip()]
 
     axfr_file = os.path.join(out, "zone_transfer.txt")
     axfr_results = []
     for ns in ns_list:
-        code, stdout, _ = exec_cmd([TOOLS["dig"], f"@{ns}", target, "AXFR"], timeout=t)
+        # subjeknya zona target; nameserver-nya lazim milik pihak ketiga
+        code, stdout, _ = g.run_tool("dig-axfr", [TOOLS["dig"], f"@{ns}", target, "AXFR"],
+                                     hosts=[target], timeout=t, note=f"ns={ns}")
         if _axfr_has_records(stdout):
             axfr_results.append(f"=== AXFR via {ns} ===\n{stdout}")
     if axfr_results:

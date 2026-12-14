@@ -12,6 +12,7 @@ import urllib.request
 import urllib.error
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
+from core import guard
 from core.utils import info, warn, finding, read_lines, write_lines, get_working_url, cancelled
 from config import DEFAULT_USER_AGENT, TIMEOUTS
 
@@ -65,7 +66,7 @@ def _fetch(url: str, payload: dict | None = None, timeout: int = 8) -> tuple[int
         headers["Content-Type"] = "application/json"
     req = urllib.request.Request(url, data=data, headers=headers)
     try:
-        with urllib.request.urlopen(req, timeout=timeout, context=_CTX) as resp:
+        with guard.current().urlopen("http", req, timeout=timeout, context=_CTX) as resp:
             return resp.status, resp.read(200_000).decode("utf-8", "replace")
     except urllib.error.HTTPError as e:
         try:
@@ -216,8 +217,10 @@ def run(target: str, target_dir: str):
     deadline = time.monotonic() + TIMEOUTS["api"]
 
     gql_extra, doc_extra = _from_urls_file(target_dir)
-    gql_cands = list(dict.fromkeys([base + p for p in _GQL_PATHS] + gql_extra))
-    doc_cands = list(dict.fromkeys([base + p for p in _DOC_PATHS] + doc_extra))
+    # kandidat dari all_urls.txt bisa menunjuk host lain: buang yang di luar scope
+    g = guard.current()
+    gql_cands = g.filter(dict.fromkeys([base + p for p in _GQL_PATHS] + gql_extra), action="filter:api")
+    doc_cands = g.filter(dict.fromkeys([base + p for p in _DOC_PATHS] + doc_extra), action="filter:api")
 
     # ── GraphQL discovery ─────────────────────────────────────────
     endpoints = []

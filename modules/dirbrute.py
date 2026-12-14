@@ -5,8 +5,8 @@ Menggunakan ffuf (modern Go-based fuzzer) sebagai default utama.
 
 import os
 import json
-import urllib.request
-from core.utils import info, warn, run as exec_cmd, tool_available, get_working_url
+from core import guard
+from core.utils import info, warn, tool_available, get_working_url
 from config import DEFAULT_USER_AGENT, TIMEOUTS, TOOLS, WORDLIST_PATHS
 
 _WORDLIST_URL     = "https://raw.githubusercontent.com/v0re/dirb/master/wordlists/common.txt"
@@ -25,7 +25,9 @@ def _download_wordlist() -> str | None:
     os.makedirs(os.path.dirname(_WORDLIST_BUNDLED), exist_ok=True)
     info("wordlist tidak ditemukan, mengunduh fallback...")
     try:
-        urllib.request.urlretrieve(_WORDLIST_URL, _WORDLIST_BUNDLED)
+        with guard.current().urlopen("wordlist", _WORDLIST_URL, timeout=60) as resp, \
+                open(_WORDLIST_BUNDLED, "wb") as f:
+            f.write(resp.read())
         if os.path.getsize(_WORDLIST_BUNDLED) > 0:
             info(f"wordlist diunduh ke: {_WORDLIST_BUNDLED}")
             return _WORDLIST_BUNDLED
@@ -53,7 +55,8 @@ def run(target: str, target_dir: str):
     # ── Gunakan ffuf sebagai alat utama ───────────────────────────
     if tool_available(TOOLS["ffuf"]):
         info("menjalankan ffuf directory brute-force...")
-        code, stdout, stderr = exec_cmd(
+        code, stdout, stderr = guard.current().run_tool(
+            "ffuf",
             [
                 TOOLS["ffuf"],
                 "-u", f"{url}/FUZZ",
@@ -66,7 +69,7 @@ def run(target: str, target_dir: str):
                 "-t", "50",
                 "-timeout", "10",
             ],
-            timeout=t,
+            hosts=[url], timeout=t,
         )
         info("ffuf selesai")
         _parse_ffuf_results(ffuf_out, result_file, out)
@@ -82,7 +85,7 @@ def _parse_ffuf_results(json_file: str, txt_file: str, out_dir: str):
         return
 
     try:
-        with open(json_file) as f:
+        with open(json_file, encoding="utf-8", errors="replace") as f:
             data = json.load(f)
     except Exception as e:
         warn(f"gagal membaca JSON hasil ffuf: {e}")
@@ -105,11 +108,11 @@ def _parse_ffuf_results(json_file: str, txt_file: str, out_dir: str):
         formatted_lines.append(line)
 
     # Tulis ke ffuf_results.txt agar dibaca oleh report.py (menjaga kompatibilitas)
-    with open(txt_file, "w") as f:
+    with open(txt_file, "w", encoding="utf-8") as f:
         f.write("\n".join(formatted_lines) + "\n")
 
     # Tulis ke found_paths.txt sebagai cadangan ringkas
-    with open(os.path.join(out_dir, "found_paths.txt"), "w") as f:
+    with open(os.path.join(out_dir, "found_paths.txt"), "w", encoding="utf-8") as f:
         f.write("\n".join(formatted_lines) + "\n")
 
     info(f"path ditemukan: {len(formatted_lines)}")

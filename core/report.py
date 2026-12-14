@@ -12,6 +12,12 @@ def _count(path: str) -> int:
     return count_lines(path) if os.path.exists(path) else 0
 
 
+def _takeover_count(target_dir: str) -> int:
+    # hanya entri berstatus rentan; file output subzy juga memuat yang tidak rentan
+    from core.findings import takeover_candidates
+    return len(takeover_candidates(target_dir))
+
+
 class Report:
     def __init__(self, target: str, target_dir: str):
         self.target     = target
@@ -63,7 +69,7 @@ class Report:
             "secrets":      _count(f"{d}/js/js_secrets.txt"),
             "missing_hdrs": _count(f"{d}/security/missing_headers.txt"),
             "cookies_bad":  _count(f"{d}/security/insecure_cookies.txt"),
-            "takeover":     _count(f"{d}/security/takeover.txt"),
+            "takeover":     _takeover_count(d),
             "disc_params":  _count(f"{d}/params/discovered_params.txt"),
             "cors":         cors_findings,
             "graphql":      _count(f"{d}/api/graphql_endpoints.txt"),

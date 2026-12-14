@@ -122,7 +122,7 @@ _STOP_WINDOW = 3.0   # detik antara dua tekanan ctrl+x
 
 
 def _clock(secs: float) -> str:
-    # clamp negatif (jam dinding mundur: NTP step / ganti DST) → 00:00, bukan -1:59
+    # clamp negatif (jam dinding mundur: NTP step / ganti DST) → 00:00
     secs = max(int(secs), 0)
     return f"{secs // 60:02d}:{secs % 60:02d}"
 
@@ -161,8 +161,8 @@ def _parse_local(text: str) -> dict | None:
 
 
 class ReconTUI(App):
-    # bingkai round (╭╮╰╯) ada di Consolas; vkey/hkey (▕ ▔) tidak, jadi tidak dipakai.
-    # #status dan #prompt sengaja tidak di-dock: dock bottom yang sama saling timpa dengan Footer
+    # bingkai round (╭╮╰╯) dipakai karena glyph-nya tersedia di Consolas (vkey/hkey ▕ ▔ tidak).
+    # #status dan #prompt tidak di-dock: dock bottom yang sama saling timpa dengan Footer
     CSS = """
     Screen { background: $background; }
 
@@ -630,6 +630,10 @@ class ReconTUI(App):
             msg = (got.get("message") or "").strip()
             if msg:
                 self._say(msg, "green")
+                from core import ai
+                note = ai.scope_note(msg, self.scope, self.target or "")
+                if note:
+                    self._say(note, "bold yellow")
             return
 
         target = _clean_target(got.get("target") or "")
@@ -695,7 +699,7 @@ class ReconTUI(App):
         try:
             target_dir = run_target(
                 target=target, output_dir=self.output_dir, fases=fases,
-                resume=resume, on_fase=self._on_fase,
+                resume=resume, on_fase=self._on_fase, scope=self.scope,
             )
         except Exception as exc:
             self.call_from_thread(self._finish, None, str(exc))

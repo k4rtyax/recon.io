@@ -13,6 +13,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
 
 from config import FASE_LIST, DEFAULT_OUTPUT_DIR
+from core import guard
 from core.report import Report
 from core.utils import (info, ok, warn, err, section, console, sink_active, cancelled,
                         reset_cancel, target_folder_name)
@@ -63,7 +64,7 @@ def _setup_dirs(target_dir: str, fases: list = None):
 
 
 def _get_waves(fases: list[str], available: set[str]) -> tuple[list[list[str]], list[str]]:
-    # G2: fase dependen (js/params/api) butuh output 'urls'. Bila prasyaratnya
+    # Fase dependen (js/params/api) butuh output 'urls'. Bila prasyaratnya
     # tidak ikut terpilih, fase itu dilewati + diberi peringatan, daripada jalan
     # tanpa input tanpa pemberitahuan. `available` = fase yang outputnya ada:
     # pending + yang sudah selesai di run sebelumnya (--resume).
@@ -119,7 +120,7 @@ def _resolve_target_dir(target: str, output_dir: str, resume: bool) -> str:
     if resume:
         # --resume tapi belum ada run sebelumnya: pakai folder tanggal hari ini.
         return os.path.join(base, date_tag)
-    # G3: run baru non-resume. Jangan menimpa run lain di hari yang sama, supaya
+    # Run baru non-resume. Jangan menimpa run lain di hari yang sama, supaya
     # run kedua tidak mewarisi marker .done run pertama. Folder langsung di-klaim
     # (dibuat) agar pemanggilan berikutnya mendeteksi tabrakan dan menambah akhiran.
     candidate = os.path.join(base, date_tag)
@@ -146,7 +147,6 @@ def _run_fase(
     target: str,
     target_dir: str,
     on_fase=None,
-    scope=None,
 ) -> bool:
     mod = FASE_MAP[fase]
     if cancelled():
@@ -154,12 +154,9 @@ def _run_fase(
         return False
     _notify(on_fase, fase, "start")
     try:
-        # D1: hanya fase subdomain yang memfilter host temuan lewat scope. Modul
-        # lain tetap dipanggil dengan tanda tangan run(target, target_dir).
-        if fase == "subdomain":
-            mod.run(target, target_dir, scope=scope)
-        else:
-            mod.run(target, target_dir)
+        # scope dan kebijakan tool tidak dioper ke modul: semua kontak jaringan
+        # modul lewat sesi guard yang dibuka run_target
+        mod.run(target, target_dir)
         if cancelled():
             # tool-nya dimatikan di tengah jalan, hasilnya tidak lengkap:
             # jangan tandai selesai supaya --resume mengulang fase ini
@@ -238,9 +235,11 @@ def run_target(
     --resume, atau tidak dijalankan karena recon dihentikan). Bisa dipanggil
     dari thread worker.
 
-    `scope` opsional (D1): bila diberikan, fase subdomain memfilter host temuan
-    lewat scope sebelum mem-probe/meresolusinya. Keyword-only dengan default None
-    supaya pemanggil lama (core/tui.py, core/ai.py) tetap kompatibel.
+    `scope` opsional: dipakai sesi guard (core/guard.py) yang membungkus semua
+    fase. Setiap kontak jaringan dicek ke scope dan kebijakan tool, lalu dicatat
+    di <folder run>/audit.jsonl. Tanpa scope, pagarnya target + subdomainnya.
+    Target yang di luar scope ditolak di sini dengan GuardDenied, siapa pun
+    pemanggilnya (CLI, TUI, atau usulan AI).
 
     Recon bisa dihentikan dari thread lain lewat core.utils.cancel_all().
 
@@ -257,6 +256,10 @@ def run_target(
         err(f"Fase tidak dikenal: {', '.join(invalid)}")
         err(f"Fase yang tersedia: {', '.join(FASE_LIST)}")
         return None
+
+    in_scope, why = guard.host_in_scope(scope, target, target)
+    if not in_scope:
+        raise guard.GuardDenied(f"{target} di luar scope ({why})")
 
     reset_cancel()
     target_dir = _resolve_target_dir(target, output_dir, resume)
@@ -287,6 +290,52 @@ def run_target(
     for fase in done_fases + dropped:
         _notify(on_fase, fase, "skip")
 
+    with guard.session(target, target_dir, scope) as g:
+        info(f"policy : {g.level}" + (f", dilarang: {', '.join(sorted(g.deny_tools))}" if g.deny_tools else ""))
+        g.event("start", why, fases=list(fases), resume=resume, policy=g.level,
+                deny_tools=sorted(g.deny_tools),
+                scope=scope.summary() if scope is not None else None)
+        _run_waves(waves, target, target_dir, on_fase, total, done_fases)
+        g.event("end", g.summary())
+        guard_note = g.summary()
+
+    # tambah ke report dalam urutan FASE_LIST, bukan urutan selesai
+    for fase in FASE_LIST:
+        if fase in done_fases:
+            _add_to_report(report, fase)
+
+    if cancelled():
+        warn("recon dihentikan, report dibuat dari fase yang sudah selesai")
+
+    # triase temuan: dedup + gerbang, ikut masuk laporan utama (konteks AI)
+    found = []
+    try:
+        from core import findings
+        found = findings.process(target, target_dir, output_dir)
+        if found:
+            report.add_section("Triase temuan",
+                               f"```\n{findings.render_brief(found)}\n```\n"
+                               "Rinci: `report/findings.md`. Putusan dari aturan deterministik, bukan AI.\n")
+    except Exception as exc:
+        warn(f"triase temuan gagal: {exc}")
+
+    done_c  = len(done_fases)
+    md_path, txt_path = report.save()
+    _print_summary(report)
+
+    section("selesai")
+    info(f"fase berhasil : {done_c}/{total}")
+    info(f"report md     : {md_path}")
+    info(f"report txt    : {txt_path}")
+    info(f"audit         : {os.path.join(target_dir, guard.AUDIT_FILE)} ({guard_note})")
+    if found:
+        info(f"triase        : {os.path.join(target_dir, 'report', 'findings.md')}")
+        info(findings.summary_line(found))
+
+    return target_dir
+
+
+def _run_waves(waves, target, target_dir, on_fase, total, done_fases):
     with Progress(
         TextColumn("[bold blue]{task.description}"),
         BarColumn(bar_width=30),
@@ -307,7 +356,7 @@ def run_target(
             if len(wave) == 1:
                 fase = wave[0]
                 progress.update(task_id, description=f"fase: {fase}")
-                if _run_fase(fase, target, target_dir, on_fase, scope=scope):
+                if _run_fase(fase, target, target_dir, on_fase):
                     done_fases.append(fase)
                 progress.advance(task_id)
             else:
@@ -315,7 +364,7 @@ def run_target(
                 progress.update(task_id, description=f"paralel ({len(wave)} fase)")
                 with ThreadPoolExecutor(max_workers=len(wave)) as executor:
                     future_to_fase = {
-                        executor.submit(_run_fase, f, target, target_dir, on_fase, scope): f
+                        executor.submit(_run_fase, f, target, target_dir, on_fase): f
                         for f in wave
                     }
                     for future in as_completed(future_to_fase):
@@ -323,25 +372,6 @@ def run_target(
                         if future.result():
                             done_fases.append(fase)
                         progress.advance(task_id)
-
-    # tambah ke report dalam urutan FASE_LIST, bukan urutan selesai
-    for fase in FASE_LIST:
-        if fase in done_fases:
-            _add_to_report(report, fase)
-
-    if cancelled():
-        warn("recon dihentikan, report dibuat dari fase yang sudah selesai")
-
-    done_c  = len(done_fases)
-    md_path, txt_path = report.save()
-    _print_summary(report)
-
-    section("selesai")
-    info(f"fase berhasil : {done_c}/{total}")
-    info(f"report md     : {md_path}")
-    info(f"report txt    : {txt_path}")
-
-    return target_dir
 
 
 def _add_to_report(report: Report, fase: str):

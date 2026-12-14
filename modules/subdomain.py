@@ -12,13 +12,15 @@ import random
 import string
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from core.utils import info, warn, run as exec_cmd, tool_available, read_lines, write_lines
+from core import guard
+from core.utils import info, warn, tool_available, read_lines, write_lines
 from config import TIMEOUTS, TOOLS
 
 
-def _amass_major_version() -> int | None:
+def _amass_major_version(target: str) -> int | None:
     """Deteksi major version amass dari `amass -version`. None bila gagal dibaca."""
-    _, out, errout = exec_cmd([TOOLS["amass"], "-version"], timeout=10)
+    _, out, errout = guard.current().run_tool(
+        "amass", [TOOLS["amass"], "-version"], hosts=[target], timeout=10, note="cek versi")
     m = re.search(r"v?(\d+)\.\d+", f"{out}\n{errout}")
     return int(m.group(1)) if m else None
 
@@ -39,7 +41,7 @@ def _parse_tlsx(json_file: str, target: str) -> list[str]:
             except Exception:
                 continue
             if not isinstance(data, dict):
-                # F1: baris JSON valid tapi bukan objek (angka/str/array) → lewati
+                # baris JSON valid tapi bukan objek (angka/str/array) → lewati
                 continue
             names = list(data.get("subject_an") or [])
             cn = data.get("subject_cn")
@@ -56,14 +58,15 @@ def _parse_tlsx(json_file: str, target: str) -> list[str]:
 
 def _wildcard_ips(target: str) -> set[str]:
     """Probe subdomain acak untuk mendeteksi wildcard DNS. Return set IP, kosong jika tidak ada."""
-    from core.utils import warn as _warn
     probe = "wc-" + "".join(random.choices(string.ascii_lowercase + string.digits, k=10)) + "." + target
     try:
-        return {r[4][0] for r in socket.getaddrinfo(probe, None)}
+        return guard.current().resolve(probe)
+    except guard.GuardDenied:
+        return set()  # probe di luar scope: tidak diresolusi, tercatat di audit
     except socket.gaierror:
         return set()  # NXDOMAIN, tidak ada wildcard, normal
     except OSError as e:
-        _warn(f"wildcard DNS check gagal ({e}), filter wildcard dilewati, hasil mungkin mengandung false positive")
+        warn(f"wildcard DNS check gagal ({e}), filter wildcard dilewati, hasil mungkin mengandung false positive")
         return set()
 
 
@@ -74,7 +77,7 @@ def _filter_dns_wildcards(hosts: list[str], wc_ips: set[str]) -> tuple[list[str]
 
     def _is_wildcard(host: str) -> bool:
         try:
-            ips = {r[4][0] for r in socket.getaddrinfo(host, None)}
+            ips = guard.current().resolve(host)
             return bool(ips) and ips.issubset(wc_ips)
         except OSError:
             # NXDOMAIN atau timeout → bukan wildcard yang confirm, tetap simpan
@@ -95,9 +98,10 @@ def _filter_dns_wildcards(hosts: list[str], wc_ips: set[str]) -> tuple[list[str]
     return kept, dropped
 
 
-def run(target: str, target_dir: str, scope=None):
-    # D1: `scope` opsional. Bila diberikan, host difilter lewat scope SEBELUM
-    # ada kontak jaringan aktif (tlsx, dnsx, resolusi wildcard, probe httpx).
+def run(target: str, target_dir: str):
+    # host disaring guard (scope) SEBELUM ada kontak jaringan aktif
+    # (tlsx, dnsx, resolusi wildcard, probe httpx).
+    g = guard.current()
     out = os.path.join(target_dir, "subdomain")
     all_file   = os.path.join(out, "all_subdomains.txt")
     alive_file = os.path.join(out, "alive_subdomains.txt")
@@ -106,7 +110,8 @@ def run(target: str, target_dir: str, scope=None):
     # ── 1a. subfinder (Pencarian Pasif) ──────────────────────────
     sf_out = os.path.join(out, "subfinder.txt")
     if tool_available(TOOLS["subfinder"]):
-        exec_cmd([TOOLS["subfinder"], "-d", target, "-silent", "-o", sf_out], timeout=t)
+        g.run_tool("subfinder", [TOOLS["subfinder"], "-d", target, "-silent", "-o", sf_out],
+                   hosts=[target], timeout=t)
         info("subfinder selesai")
     else:
         warn("subfinder tidak ditemukan, subdomain enumeration dilewati")
@@ -115,13 +120,13 @@ def run(target: str, target_dir: str, scope=None):
     # ── 1b. amass (Pasif) ────────────────────────────────────────
     amass_out = os.path.join(out, "amass.txt")
     if tool_available(TOOLS["amass"]):
-        major = _amass_major_version()
+        major = _amass_major_version(target)
         if major is not None and major >= 5:
             warn(f"amass v{major} memakai arsitektur engine (bukan one-shot), dilewati, passive enum dicover subfinder")
         else:
-            exec_cmd(
-                [TOOLS["amass"], "enum", "-passive", "-d", target, "-o", amass_out],
-                timeout=min(t, 180),
+            g.run_tool(
+                "amass", [TOOLS["amass"], "enum", "-passive", "-d", target, "-o", amass_out],
+                hosts=[target], timeout=min(t, 180),
             )
             info("amass selesai")
     else:
@@ -131,9 +136,10 @@ def run(target: str, target_dir: str, scope=None):
     osint_out = os.path.join(out, "osint_passive.txt")
     try:
         from core import apikeys
-        hosts = apikeys.passive_subdomains(target)
-        if hosts:
-            write_lines(osint_out, hosts)
+        if g.allow("osint", target, action="http", note="crt.sh + API provider"):
+            hosts = apikeys.passive_subdomains(target)
+            if hosts:
+                write_lines(osint_out, hosts)
     except Exception as exc:
         warn(f"OSINT pasif dilewati: {exc}")
 
@@ -145,9 +151,10 @@ def run(target: str, target_dir: str, scope=None):
     elif not gh_token:
         warn("GITHUB_TOKEN belum diset, github-subdomains dilewati")
     else:
-        exec_cmd(
+        g.run_tool(
+            "github-subdomains",
             [TOOLS["github-subdomains"], "-d", target, "-t", gh_token, "-o", gh_out],
-            timeout=min(t, 180),
+            hosts=[target], timeout=min(t, 180), secrets=(gh_token,),
         )
         info("github-subdomains selesai")
 
@@ -158,10 +165,9 @@ def run(target: str, target_dir: str, scope=None):
         if os.path.exists(src):
             passive += read_lines(src)
     passive = sorted(set(passive))
-    # D1: tlsx melakukan TLS handshake ke tiap host, jadi host di luar scope
-    # harus dibuang di sini, bukan baru di filter akhir.
-    if scope is not None:
-        passive = scope.filter(passive)
+    # tlsx melakukan TLS handshake ke tiap host, jadi host di luar scope
+    # dibuang di sini, sebelum tlsx jalan.
+    passive = g.filter(passive, action="filter:passive")
     write_lines(passive_file, passive)
 
     tlsx_out = os.path.join(out, "tlsx_san.txt")
@@ -169,10 +175,11 @@ def run(target: str, target_dir: str, scope=None):
         warn("tlsx tidak ditemukan, SAN scraping dilewati")
     elif passive:
         tlsx_json = os.path.join(out, "tlsx.json")
-        exec_cmd(
+        g.run_tool(
+            "tlsx",
             [TOOLS["tlsx"], "-l", passive_file, "-san", "-cn",
              "-silent", "-json", "-o", tlsx_json],
-            timeout=min(t, 180),
+            list_file=passive_file, timeout=min(t, 180),
         )
         san_hosts = _parse_tlsx(tlsx_json, target)
         if san_hosts:
@@ -187,25 +194,20 @@ def run(target: str, target_dir: str, scope=None):
     if alterx_available and dnsx_available:
         info("menjalankan AlterX untuk tebakan permutasi subdomain...")
         alt_out = os.path.join(out, "alterx_permutations.txt")
-        alt_in  = sf_out
-        # D1: seed & hasil permutasi difilter scope sebelum dnsx me-resolve
-        if scope is not None:
-            alt_in = os.path.join(out, "subfinder_scoped.txt")
-            write_lines(alt_in, scope.filter(read_lines(sf_out)))
-        exec_cmd(
-            [TOOLS["alterx"], "-l", alt_in, "-silent", "-o", alt_out],
-            timeout=t
-        )
+        # seed & hasil permutasi disaring scope sebelum dnsx me-resolve
+        alt_in = g.scoped_file(sf_out)
+        g.run_tool("alterx", [TOOLS["alterx"], "-l", alt_in, "-silent", "-o", alt_out], timeout=t)
         info("AlterX selesai")
-        if scope is not None and os.path.exists(alt_out):
-            write_lines(alt_out, scope.filter(read_lines(alt_out)))
 
-        info("menjalankan dnsx untuk resolusi DNS aktif...")
-        exec_cmd(
-            [TOOLS["dnsx"], "-l", alt_out, "-wd", target, "-wt", "5", "-silent", "-o", resolved_file],
-            timeout=t
-        )
-        info("dnsx selesai")
+        if os.path.exists(alt_out):
+            info("menjalankan dnsx untuk resolusi DNS aktif...")
+            dnsx_in = g.scoped_file(alt_out)
+            g.run_tool(
+                "dnsx",
+                [TOOLS["dnsx"], "-l", dnsx_in, "-wd", target, "-wt", "5", "-silent", "-o", resolved_file],
+                list_file=dnsx_in, timeout=t,
+            )
+            info("dnsx selesai")
     else:
         if not alterx_available:
             warn("alterx tidak ditemukan, melewati tahap permutasi")
@@ -217,20 +219,19 @@ def run(target: str, target_dir: str, scope=None):
     for src in [sf_out, amass_out, osint_out, gh_out, tlsx_out, resolved_file]:
         if os.path.exists(src):
             subdomains += read_lines(src)
-    # P6-05: normalisasi lewat core.scope._norm (buang skema/port/path) supaya
+    # normalisasi lewat core.scope._norm (buang skema/port/path) supaya
     # host seperti 'api.example.com:8443' tetap bisa diresolusi dnsx/httpx.
     from core.scope import _norm
     subdomains = sorted({h for h in (_norm(s) for s in subdomains) if h})
 
-    # ── 3·scope. Buang host di luar scope SEBELUM ada kontak jaringan (D1) ──
-    if scope is not None:
-        before = len(subdomains)
-        subdomains = scope.filter(subdomains)
-        dropped = before - len(subdomains)
-        if dropped:
-            info(f"scope filter: {dropped} subdomain di luar scope dibuang, {len(subdomains)} tersisa")
+    # ── 3a. Buang host di luar scope SEBELUM ada kontak jaringan ──
+    before = len(subdomains)
+    subdomains = g.filter(subdomains, action="filter:subdomain")
+    dropped = before - len(subdomains)
+    if dropped:
+        info(f"scope filter: {dropped} subdomain di luar scope dibuang, {len(subdomains)} tersisa")
 
-    # ── 3a. Filter wildcard DNS ────────────────────────────────────
+    # ── 3b. Filter wildcard DNS ────────────────────────────────────
     wc_ips = _wildcard_ips(target)
     if wc_ips:
         warn(f"wildcard DNS terdeteksi: {target} → {', '.join(sorted(wc_ips))}")
@@ -250,13 +251,14 @@ def run(target: str, target_dir: str, scope=None):
     if tool_available(TOOLS["httpx"]) and os.path.exists(all_file):
         httpx_json = os.path.join(out, "httpx_alive.json")
         alive_info = os.path.join(out, "alive_subdomains_info.txt")
-        exec_cmd(
+        g.run_tool(
+            "httpx",
             [
                 TOOLS["httpx"], "-l", all_file,
                 "-silent", "-title", "-status-code", "-tech-detect",
                 "-json", "-o", httpx_json,
             ],
-            timeout=t,
+            list_file=all_file, timeout=t,
         )
 
         entries = []
@@ -270,7 +272,7 @@ def run(target: str, target_dir: str, scope=None):
                     except Exception as e:
                         warn(f"gagal parse baris httpx JSON: {e}")
                         continue
-                    # F1: hanya terima objek; baris non-objek (angka/str/array)
+                    # hanya terima objek; baris non-objek (angka/str/array)
                     # membuat .get(...) di bawah crash.
                     if isinstance(obj, dict):
                         entries.append(obj)
@@ -319,7 +321,7 @@ def run(target: str, target_dir: str, scope=None):
                 tech_list = data.get("technologies") or data.get("tech") or []
                 if not isinstance(tech_list, list):
                     tech_list = [tech_list]
-                # F1: paksa tiap item ke str agar ",".join tidak TypeError
+                # paksa tiap item ke str agar ",".join tidak TypeError
                 tech = ",".join(str(x) for x in tech_list)
                 info_lines.append(f"{url} [{status}] [{title}] [{tech}]")
 

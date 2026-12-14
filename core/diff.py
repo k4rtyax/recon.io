@@ -98,8 +98,7 @@ def render(diff: dict, target: str) -> str:
             lines.append(f"    + {item}")
         if len(added) > _MAX_SHOWN:
             lines.append(f"    ... {len(added) - _MAX_SHOWN} lagi")
-        # header mencantumkan "-N hilang" tapi body sebelumnya hanya me-loop
-        # added; tampilkan juga host yang removed (mirror blok added di atas)
+        # host yang hilang, sepadan dengan hitungan "-N hilang" di header
         for item in removed[:_MAX_SHOWN]:
             lines.append(f"    - {item}")
         if len(removed) > _MAX_SHOWN:

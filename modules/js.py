@@ -7,8 +7,9 @@ import os
 import re
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from urllib.parse import urlparse
-from core.utils import info, warn, finding, sink_active, run as exec_cmd, read_lines, write_lines, tool_available, get_working_url
-from config import SECRET_PATTERNS, SECRET_PLACEHOLDER_MARKERS, DEFAULT_USER_AGENT, TIMEOUTS, TOOLS
+from core import guard
+from core.utils import info, warn, finding, sink_active, read_lines, write_lines, get_working_url
+from config import SECRET_PATTERNS, SECRET_PLACEHOLDER_MARKERS, TIMEOUTS
 
 import os as _os
 _JS_WORKERS = 10
@@ -16,6 +17,7 @@ _JS_LIMIT   = int(_os.environ.get("RECON_JS_LIMIT", "50"))
 
 
 def run(target: str, target_dir: str):
+    g        = guard.current()
     out      = os.path.join(target_dir, "js")
     urls_dir = os.path.join(target_dir, "urls")
     all_urls_path = os.path.join(urls_dir, "all_urls.txt")
@@ -30,7 +32,6 @@ def run(target: str, target_dir: str):
     # ── ambil semua URL .js (filter in-scope & resolusi URL relatif) ──
     base_url = get_working_url(target)
     js_urls = []
-    target_domain = target.lower()
 
     for u in all_urls:
         u = u.strip()
@@ -53,15 +54,12 @@ def run(target: str, target_dir: str):
                 js_url = u
                 
             if parsed.path.endswith((".js", ".mjs")):
-                hostname = parsed.netloc.lower()
-                if ":" in hostname:
-                    hostname = hostname.split(":")[0]
-                if hostname == target_domain or hostname.endswith("." + target_domain):
-                    js_urls.append(js_url)
+                js_urls.append(js_url)
         except Exception:
             pass
 
-    js_urls = sorted(set(js_urls))
+    # hanya JS di host in-scope yang diunduh (JS di CDN pihak ketiga dibuang)
+    js_urls = g.filter(sorted(set(js_urls)), action="filter:js")
     js_urls_file = os.path.join(out, "js_files.txt")
     write_lines(js_urls_file, js_urls)
     info(f"JS files ditemukan: {len(js_urls)}")
@@ -82,10 +80,8 @@ def run(target: str, target_dir: str):
 
     # ── download & analisis tiap file JS (paralel) ───────────────
     def _fetch_and_parse(js_url: str):
-        code, content, _ = exec_cmd(
-            [TOOLS["curl"], "-sfL", "-A", DEFAULT_USER_AGENT, "--max-time", "15", js_url],
-            timeout=t,
-        )
+        # redirect diikuti per hop dan dicek scope (pengganti curl -sfL)
+        code, content = g.curl_get(js_url, max_time=15, timeout=t, note="js")
         if code != 0 or not content:
             return [], [], []
         eps  = [m.group(1) for m in endpoint_re.finditer(content)]

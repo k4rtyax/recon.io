@@ -9,7 +9,8 @@ Tiga kelas cek, semua NON-DESTRUKTIF:
 Guardrail wajib untuk setiap request aktif:
   1. scope re-check pada host tepat sebelum request (URL gau/wayback bisa ke pihak ketiga)
   2. chokepoint konfirmasi manusia dengan dry-run (default tidak)
-  3. audit log ke verify/exploit_log.txt
+  3. audit log ke verify/exploit_log.txt (alur) dan audit.jsonl (tiap request, via guard)
+  4. tag nuclei disaring guard.vet_nuclei_tags, termasuk yang diusulkan AI
 
 AI hanya MENGUSULKAN kandidat & MENAFSIRKAN hasil, tidak pernah menembak sendiri.
 Alur: kandidat -> [pilih] -> dry-run + [konfirmasi] -> scope re-check -> jalankan -> bukti -> tafsir AI.
@@ -23,9 +24,10 @@ from urllib.parse import urlparse, parse_qsl, urlencode, urlunparse
 
 from rich.markup import escape
 
+from core import guard
 from core.utils import (
     info, warn, err, section, console,
-    run as exec_cmd, tool_available, read_lines, get_working_url,
+    tool_available, read_lines, get_working_url,
 )
 from config import TOOLS, DEFAULT_USER_AGENT
 
@@ -71,24 +73,7 @@ def _in_target(scope, host: str, target: str) -> tuple[bool, str]:
     pihak ketiga, jadi di sini kita jatuhkan ke pagar ketat target+subdomain.
     Pola deny tetap dihormati.
     """
-    if not host:
-        return False, "host kosong"
-    h = host.strip().lower().rstrip(".")
-    t = (target or "").strip().lower().rstrip(".")
-    if t.startswith("*."):
-        t = t[2:]
-
-    if scope is not None and scope.allow:
-        return scope.check(h)
-
-    if scope is not None:
-        allowed, why = scope.check(h)     # di sini hanya pola deny yang bisa menolak
-        if not allowed:
-            return False, why
-
-    if h and t and (h == t or h.endswith("." + t)):
-        return True, "cocok target (tanpa pola in-scope)"
-    return False, "di luar target (tanpa pola in-scope)"
+    return guard.host_in_scope(scope, host, target)
 
 
 def _inject(url: str, value: str) -> str:
@@ -160,7 +145,8 @@ def _build_candidates(target_dir: str) -> list[dict]:
          "label": "default login", "why": "cek halaman login kredensial default"},
     ]
     # subzy/nuclei tetap membuat file output walau nol temuan, cek isinya.
-    if read_lines(os.path.join(target_dir, "security", "takeover.txt")):
+    from core.findings import takeover_candidates
+    if takeover_candidates(target_dir):
         cands.append({"kind": "nuclei", "tags": "takeover",
                       "label": "subdomain takeover", "why": "ada kandidat dari fase security"})
 
@@ -173,8 +159,16 @@ def _build_candidates(target_dir: str) -> list[dict]:
 
     try:
         from core import ai
-        for tag in ai.suggest_nuclei_tags(_load_context(target_dir)):
-            if tag and tag not in seen_tags:
+        # usulan AI divalidasi: bentuk tag dicek dan tag destruktif (dos, fuzz,
+        # brute-force, ...) dibuang oleh kode, jadi tetap berlaku walau AI
+        # mengabaikan prompt
+        good, bad = guard.vet_nuclei_tags(ai.suggest_nuclei_tags(_load_context(target_dir)))
+        if bad:
+            warn(f"tag usulan AI ditolak: {', '.join(bad)}")
+            guard.current().log("deny", "nuclei", "ai-suggest",
+                                "tag tidak valid atau destruktif", tags=bad)
+        for tag in good:
+            if tag not in seen_tags:
                 cands.append({"kind": "nuclei", "tags": tag,
                               "label": f"AI: {tag}", "why": "diusulkan AI dari konteks recon"})
                 seen_tags.add(tag)
@@ -215,6 +209,14 @@ def _confirm(title: str, lines: list[str]) -> bool:
     return kbmenu.confirm("Kirim request verifikasi ini?", default=False)
 
 
+def _nuclei_cmd(url: str, tags: str) -> list[str]:
+    """Perintah nuclei verifikasi. -etags memastikan template destruktif tidak
+    ikut jalan walau tag yang dipilih (mis. cve) mencakupnya."""
+    return [TOOLS["nuclei"], "-u", url, "-tags", tags,
+            "-etags", ",".join(sorted(guard.NUCLEI_DENY_TAGS)),
+            "-severity", "critical,high,medium,low", "-silent"]
+
+
 def _run_nuclei(url: str, tags: str, out: str) -> tuple[list[str], str]:
     evidence = os.path.join(out, f"nuclei_{_slug(tags)}.txt")
 
@@ -228,10 +230,9 @@ def _run_nuclei(url: str, tags: str, out: str) -> tuple[list[str], str]:
         except OSError as exc:
             warn(f"gagal memindah bukti lama ({exc}), hasil bisa tercampur run sebelumnya")
 
-    rc, _, stderr = exec_cmd(
-        [TOOLS["nuclei"], "-u", url, "-tags", tags,
-         "-severity", "critical,high,medium,low", "-o", evidence, "-silent"],
-        timeout=_VERIFY_TIMEOUT,
+    rc, _, stderr = guard.current().run_tool(
+        "nuclei", _nuclei_cmd(url, tags) + ["-o", evidence],
+        hosts=[url], timeout=_VERIFY_TIMEOUT, note="verify",
     )
     if rc != 0:
         detail = (stderr or "").strip().splitlines()
@@ -252,9 +253,10 @@ def _run_open_redirect(urls, out, scope, target, log_path) -> tuple[list[str], s
             _log(log_path, f"SKIP open_redirect url={u} alasan={why}")
             continue
         test = _inject(u, f"https://{_CANARY}/")
-        _, head, _ = exec_cmd(
+        _, head, _ = guard.current().run_tool(
+            "curl",
             [TOOLS["curl"], "-sI", "-A", DEFAULT_USER_AGENT, "--max-time", "10", test],
-            timeout=15,
+            hosts=[test], timeout=15, note="open_redirect",
         )
         loc = ""
         for line in head.splitlines():
@@ -279,10 +281,12 @@ def _run_exposed_tool(urls, out, scope, target, log_path) -> tuple[list[str], st
         if not okk:
             _log(log_path, f"SKIP exposed_tool url={u} alasan={why}")
             continue
-        code, body, _ = exec_cmd(
-            [TOOLS["curl"], "-s", "-o", "/dev/null", "-w", "%{http_code} %{size_download}",
+        # os.devnull: "/dev/null" tidak ada di Windows, curl gagal menulis output
+        code, body, _ = guard.current().run_tool(
+            "curl",
+            [TOOLS["curl"], "-s", "-o", os.devnull, "-w", "%{http_code} %{size_download}",
              "-A", DEFAULT_USER_AGENT, "--max-time", "10", u],
-            timeout=15,
+            hosts=[u], timeout=15, note="exposed_tool",
         )
         status = (body.strip().split() or ["?"])[0]
         if status in {"200", "401", "403", "500"}:
@@ -297,6 +301,13 @@ def _run_exposed_tool(urls, out, scope, target, log_path) -> tuple[list[str], st
 
 def run_verify(target: str, target_dir: str, scope=None):
     """Entry point verifikasi. Interaktif, tidak dipanggil dari runner paralel."""
+    with guard.session(target, target_dir, scope) as g:
+        _run_verify(target, target_dir, scope)
+        if g.denied:
+            info(f"{g.summary()}, rinci di {os.path.join(target_dir, guard.AUDIT_FILE)}")
+
+
+def _run_verify(target: str, target_dir: str, scope):
     section(f"verifikasi PoC, {target}")
 
     if not (sys.stdin.isatty() and sys.stdout.isatty()):
@@ -354,8 +365,13 @@ def run_verify(target: str, target_dir: str, scope=None):
             if not tool_available(TOOLS["nuclei"]):
                 warn(f"skip '{c['label']}': nuclei tidak ada")
                 continue
-            cmd = (f"{TOOLS['nuclei']} -u {url} -tags {c['tags']} "
-                   f"-severity critical,high,medium,low -silent")
+            # gerbang terakhir sebelum eksekusi, apa pun sumber kandidatnya
+            good, bad = guard.vet_nuclei_tags(c["tags"].split(","))
+            if bad or not good:
+                warn(f"skip '{c['label']}': tag ditolak ({', '.join(bad) or 'kosong'})")
+                _log(log_path, f"SKIP kind=nuclei tags={c['tags']} alasan=tag ditolak")
+                continue
+            cmd = " ".join(_nuclei_cmd(url, c["tags"]))
             if not _confirm(f"nuclei [{c['tags']}]", [cmd]):
                 _log(log_path, f"ditolak kind=nuclei tags={c['tags']}")
                 continue
@@ -416,7 +432,7 @@ def run_verify(target: str, target_dir: str, scope=None):
 
     try:
         from core import ai
-        verdict = ai.interpret_nuclei(target, combined)
+        verdict = ai.interpret_nuclei(target, combined, scope)
         if verdict:
             section("tafsir AI")
             console.print(escape(verdict))

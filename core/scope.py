@@ -90,7 +90,7 @@ def _match(pattern: str, host: str) -> bool:
 
     if p.startswith("*."):
         # apex + semua subdomain. base sendiri masih boleh mengandung wildcard
-        # (mis. `*.example.*`), jadi dicocokkan lewat rekursi, bukan endswith().
+        # (mis. `*.example.*`), jadi dicocokkan lewat rekursi.
         base = p[2:]
         if not base:
             return False
@@ -109,6 +109,53 @@ def _match(pattern: str, host: str) -> bool:
 
     regex = "^" + r"[^.]+".join(re.escape(part) for part in p.split("*")) + "$"
     return re.match(regex, host) is not None
+
+
+def registrable(host: str) -> str:
+    """Domain terdaftar dari sebuah host: api.shop.example.co.uk -> example.co.uk.
+    Heuristik dari daftar akhiran di modul ini, bukan Public Suffix List."""
+    labels = _norm(host).split(".")
+    if len(labels) <= 2:
+        return ".".join(labels)
+    n = 3 if _is_tld_suffix(".".join(labels[-2:])) else 2
+    return ".".join(labels[-n:])
+
+
+def _tld_regex() -> str:
+    multi = "|".join(re.escape(t) for t in sorted(_MULTI_TLDS))
+    slds  = "|".join(sorted(_GENERIC_SLDS))
+    return rf"(?:[a-z0-9-]+|{multi}|(?:{slds})\.[a-z]{{2}})"
+
+
+def host_regex(pattern: str) -> str | None:
+    """Regex host (tanpa jangkar, sintaks RE2) yang setara _match(pattern, host).
+
+    Dipakai untuk meneruskan scope ke crawler (katana -cs / -cos), yang hanya
+    menerima regex. None bila pola kosong. Dijaga setara dengan _match oleh
+    tests/test_scope_regex.py.
+    """
+    p = pattern.strip().lower().rstrip(".")
+    if not p:
+        return None
+    if "*" not in p:
+        return re.escape(p)
+    if p == "*":
+        return r"[^/@:]+"
+    if p.startswith("*."):
+        base = host_regex(p[2:])
+        return None if base is None else rf"(?:[^/@:]+\.)?{base}"
+    if p.endswith(".*"):
+        prefix = host_regex(p[:-2])
+        return None if prefix is None else rf"{prefix}\.{_tld_regex()}"
+    return r"[^./@:]+".join(re.escape(part) for part in p.split("*"))
+
+
+def url_regex(patterns) -> str | None:
+    """Satu regex URL untuk semua `patterns` (alternasi), atau None bila kosong."""
+    hosts = [r for r in (host_regex(p) for p in patterns) if r]
+    if not hosts:
+        return None
+    return r"(?i)^https?://(?:[^/@]*@)?(?:" + "|".join(hosts) + r")(?::[0-9]+)?(?:[/?#]|$)"
 
 
 def _find_col(fieldnames, candidates) -> str | None:

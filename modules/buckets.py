@@ -12,6 +12,7 @@ import urllib.request
 import urllib.error
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
+from core import guard
 from core.utils import info, warn, finding, write_lines, cancelled
 from config import DEFAULT_USER_AGENT, TIMEOUTS
 
@@ -98,8 +99,10 @@ def _targets_for(bucket: str) -> list[tuple[str, str]]:
 
 def _fetch(url: str, timeout: int) -> tuple[int, str]:
     req = urllib.request.Request(url, headers={"User-Agent": DEFAULT_USER_AGENT})
+    g = guard.current()
     try:
-        with urllib.request.urlopen(req, timeout=timeout, context=_CTX) as resp:
+        # request-nya ke penyedia cloud; yang dicek scope adalah target (subjek)
+        with g.urlopen("bucket-probe", req, subject=g.target, timeout=timeout, context=_CTX) as resp:
             return resp.status, resp.read(4096).decode("utf-8", "replace")
     except urllib.error.HTTPError as e:
         try:

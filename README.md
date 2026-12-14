@@ -72,6 +72,11 @@ recon --check                                 # cek tools dan API mana yang suda
 | `--fase NAMA` | pilih fase, pisah koma, contoh: `subdomain,urls,js` |
 | `--recon-subs` | enum subdomain dulu, lalu recon tiap subdomain aktif |
 | `--scope FILE` | batasi ke target in-scope saja (file `.txt`/`.csv` HackerOne) |
+| `--policy LEVEL` | batas kelas tool: `passive`, `active`, atau `intrusive` (default) |
+| `--deny-tools A,B` | larang tool tertentu, contoh: `nmap,naabu,ffuf` |
+| `--validate` | validasi kandidat temuan dengan cek deterministik setelah recon |
+| `--findings` | tampilkan triase temuan run terakhir tanpa recon ulang |
+| `--mark ID=STATUS` | tandai temuan `dilaporkan` / `diabaikan` / `baru` |
 | `--resume` | lanjutkan run terakhir, fase yang sudah selesai dilewati |
 | `--diff` | tampilkan yang baru muncul dibanding run sebelumnya |
 | `--notify` | kirim ringkasan ke Discord/Slack/Telegram |
@@ -136,6 +141,116 @@ argumen menampilkan bantuan seperti biasa.
 
 ---
 
+## Scope, kebijakan tool & audit
+
+Semua kontak jaringan lewat satu pintu (`core/guard.py`). Modul fase tidak bisa memanggil
+tool atau membuka koneksi sendiri, jadi tiga hal ini berlaku di setiap fase, di fase
+verifikasi, dan untuk target yang diusulkan AI:
+
+**Scope.** Host yang dihubungi harus in-scope. Tanpa `--scope`, pagarnya target dan
+subdomainnya. Pola `!` selalu menang.
+
+```
+recon -d example.com --scope scope.txt
+```
+
+```
+# scope.txt
+*.example.com
+!blog.example.com        # dikecualikan program
+!*.dev.example.com
+```
+
+Yang ikut dijaga: daftar host hasil enumerasi sebelum diserahkan ke tlsx/dnsx/httpx/nuclei,
+URL historis (gau/wayback) sebelum ke arjun dan probe API, file JS di CDN pihak ketiga,
+crawler katana (dibatasi lewat `-cs`/`-cos`, bukan root domain bawaannya), dan tiap hop
+redirect. Redirect ke host luar scope (misalnya SSO pihak ketiga) tidak diikuti.
+
+**Kebijakan tool.** Tiap tool punya kelas. `--policy` menentukan batas tertingginya:
+
+| Level | Yang boleh jalan |
+| ----- | ---------------- |
+| `passive` | sumber pihak ketiga saja: subfinder, amass, crt.sh/API OSINT, gau, whois, dig, dnsx |
+| `active` | + request wajar ke target: httpx, tlsx, curl, katana, wafw00f, subzy, cek bucket, AXFR |
+| `intrusive` | + scan dan brute force: nmap, naabu, ffuf, arjun, nuclei, probe pantulan parameter |
+
+```
+recon -d example.com --policy active               # program melarang scan otomatis
+recon -d example.com --deny-tools nmap,naabu,ffuf  # larang tool tertentu saja
+```
+
+**Audit.** Setiap keputusan, diizinkan maupun ditolak, dicatat di `audit.jsonl` dalam folder
+run: waktu, tool, kelas, host, alasan, dan baris perintahnya (token API disamarkan).
+File ini bisa jadi lampiran kalau program menanyakan apa saja yang kamu kirim.
+
+Guard mengontrol host yang diberikan ke tool dan request yang dibuat recon.io sendiri.
+Perilaku internal tool pihak ketiga (misalnya template nuclei yang mengikuti redirect)
+di luar jangkauannya, jadi ini pagar scope, bukan sandbox.
+
+---
+
+## Triase temuan
+
+Setiap run menghasilkan `report/findings.md`: temuan dari semua fase dikumpulkan, yang sama
+digabung, lalu tiap temuan diberi satu putusan. Aturannya deterministik, tidak memakai AI.
+
+| Putusan | Artinya |
+| ------- | ------- |
+| `siap` | buktinya cukup, layak ditulis jadi laporan |
+| `butuh-bukti` | kandidat, belum ada bukti dampak |
+| `ditahan` | kelas yang lazim ditutup informative, atau dibantah validator |
+| `duplikat` | sudah kamu laporkan/abaikan, atau varian dari temuan lain |
+
+- **Dedup.** Secret yang sama di lima file JS jadi satu temuan dengan lima lokasi. Template
+  nuclei yang sama di dua puluh host jadi satu temuan utama, sisanya ditandai varian.
+- **Riwayat.** Temuan dicatat per domain di `<output>/.findings/`, jadi run berikutnya tahu
+  mana yang baru. Subdomain yang di-recon terpisah (`--recon-subs`) berbagi satu riwayat.
+- **Ditahan.** Header keamanan yang hilang, flag cookie, introspeksi GraphQL, open redirect
+  tanpa dampak lanjutan, CORS tanpa kredensial, API key yang memang publik (Google Maps,
+  Stripe publishable), dan hasil nuclei severity info/low.
+- **Siap** tidak pernah diberikan dari output scanner saja. Putusan itu hanya muncul dari
+  bukti validator (bagian berikutnya).
+
+```
+recon -d example.com --findings                          # lihat triase run terakhir
+recon -d example.com --mark 3fa9c1=dilaporkan:H1-123456  # sudah dilaporkan, jangan muncul lagi
+recon -d example.com --mark 77ab02=diabaikan:"milik CDN"
+```
+
+Aturan "ditahan" diambil dari daftar pengecualian yang umum di program bug bounty. Kebijakan
+tiap program berbeda, jadi alasan tiap putusan selalu dicantumkan supaya bisa kamu nilai ulang.
+
+---
+
+## Validasi bukti
+
+`--validate` memeriksa ulang kandidat temuan dengan cek yang hasilnya bisa direproduksi.
+Hanya GET, HEAD, dan query DNS ke host in-scope, selalu dengan kontrol pembanding:
+
+| Kelas | Yang dicek |
+| ----- | ---------- |
+| CORS | origin acak (bukan `evil.com`) ikut dipantulkan bersama kredensial? |
+| takeover | CNAME menunjuk layanan pihak ketiga yang belum diklaim (fingerprint atau NXDOMAIN)? |
+| bucket | listing benar-benar berisi objek, dan bucket dirujuk aset target? |
+| exposed tool | respons memuat tanda khas, dan path acak tidak memberi respons serupa (soft 404)? |
+| secret | JWT masih berlaku? nilai kunci punya entropi wajar? (tanpa jaringan) |
+| pantulan parameter | canary terpantul tanpa encoding di konteks yang bisa dieksekusi? |
+
+```
+recon -d example.com --validate              # recon lalu validasi
+recon -d example.com --findings --validate   # validasi run terakhir, tanpa recon ulang
+```
+
+Hasil tiap cek: `terverifikasi` (naik jadi `siap`), `sebagian` (kondisi teknis terbukti,
+dampak masih harus kamu tunjukkan), `terbantah` (jadi `ditahan`), atau `tidak-pasti`.
+Buktinya disimpan di `validate/evidence.json` dan ikut tampil di `report/findings.md`.
+
+Yang sengaja tidak dilakukan: memakai kredensial yang ditemukan, mengklaim resource
+takeover, mengunduh heap dump, dan menjalankan JavaScript. Bukti eksekusi XSS di browser
+dan SSRF blind (butuh server OOB) belum ada; untuk dua itu validator hanya sampai `sebagian`.
+
+---
+
 ## Asisten AI (opsional)
 
 AI bisa bantu navigasi recon lewat obrolan biasa. Tanpa AI, semua fase tetap jalan normal.
@@ -170,6 +285,7 @@ Kalau program melarang data keluar ke pihak ketiga, pakai Ollama atau LM Studio.
 | Provider | Keterangan |
 | -------- | ---------- |
 | **Gemini** (default) | Gratis, [ai.google.dev](https://ai.google.dev) |
+| **Claude Code** | Pakai `claude.exe` + login akun claude.ai, tanpa API key. Default `claude-sonnet-5`, dijalankan tanpa tools |
 | **Groq** | Gratis, cepat, [console.groq.com](https://console.groq.com) |
 | **OpenRouter** | Akses banyak model, [openrouter.ai](https://openrouter.ai) |
 | **OpenAI** | GPT-4o dll, [platform.openai.com](https://platform.openai.com) |
@@ -202,6 +318,8 @@ cp .env.example .env   # buat file pengaturan dari template
 | `RECON_TOOL_<NAMA>` | nama tool | path ke binary tool tertentu |
 | `RECON_WORDLIST` | auto-detect | path ke wordlist untuk dirbrute |
 | `RECON_BUCKET_MAX` | `400` | maks kandidat nama bucket yang dites |
+| `RECON_POLICY` | `intrusive` | batas kelas tool, sama dengan `--policy` |
+| `RECON_DENY_TOOLS` | kosong | tool yang dilarang, pisah koma, sama dengan `--deny-tools` |
 | `RECON_NOTIFY_*` | kosong | webhook Discord/Slack/Telegram untuk `--notify` |
 | `RECON_AI_REDACT` | `1` | sensor data sensitif sebelum dikirim ke AI cloud |
 
@@ -299,10 +417,30 @@ panggil dari cron:
         ├── buckets/
         │   ├── found_buckets.txt
         │   └── open_buckets.txt
+        ├── validate/                        (kalau pakai --validate)
+        │   ├── evidence.json
+        │   └── xss_reflection.jsonl
+        ├── audit.jsonl                      (tiap request: diizinkan / ditolak + alasan)
         └── report/
             ├── report_example.com.md
-            └── report_example.com.txt
+            ├── report_example.com.txt
+            ├── findings.md                  (triase: siap / butuh-bukti / ditahan / duplikat)
+            └── findings.json
 ```
+
+Riwayat temuan antar-run ada di `./results/.findings/<domain>.json`.
+
+---
+
+## Tes
+
+```bash
+pip install pytest
+python -m pytest
+```
+
+Semua tes offline. Koneksi ke alamat selain loopback, query DNS, dan eksekusi tool
+sungguhan digagalkan oleh fixture, jadi tes tidak pernah menyentuh target mana pun.
 
 ---
 

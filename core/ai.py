@@ -1,12 +1,15 @@
 """
-AI assistant, Google Gemini via REST API (stdlib, tanpa dependency tambahan).
+AI assistant untuk hasil recon (stdlib, tanpa dependency tambahan).
+Provider: Gemini dan OpenAI-compatible lewat REST API, atau Claude Code lewat claude.exe.
 
-Dua mode:
-  - attack_suggestions() : saran serangan berprioritas dari hasil recon (flag --ai)
-  - ask()                : tanya-jawab bebas atas hasil recon  (flag --ask "...")
+Fungsi utama:
+  - attack_suggestions()  : saran serangan berprioritas dari hasil recon (flag --ai)
+  - ask()                 : tanya-jawab bebas atas hasil recon  (flag --ask "...")
+  - chat_session()        : mode percakapan, AI mengusulkan recon, user mengonfirmasi
+  - suggest_nuclei_tags() / interpret_nuclei() : bantuan fase verify
 
-API key dibaca dari env GEMINI_API_KEY (atau GOOGLE_API_KEY). Tidak pernah ditulis
-ke disk maupun di-commit. Bila key tidak ada, fitur dilewati dengan aman.
+Key dibaca dari env atau .env (diisi --setup-ai). File .env di-ignore git.
+Bila provider belum dikonfigurasi, fitur AI dilewati dengan aman.
 
 Provider (env RECON_AI_PROVIDER):
   gemini  (default), key dari GEMINI_API_KEY / GOOGLE_API_KEY
@@ -15,10 +18,18 @@ Provider (env RECON_AI_PROVIDER):
                       atau http://localhost:11434/v1 utk Ollama) + RECON_AI_MODEL;
                       key dari RECON_AI_KEY / OPENAI_API_KEY / GROQ_API_KEY
                       (Ollama lokal tak butuh key)
+  claude           , Claude Code CLI (claude.exe -p) memakai login akun claude.ai
+                      yang sudah ada, tanpa API key. Path dari RECON_CLAUDE_PATH,
+                      lalu PATH, lalu ~/.local/bin/claude(.exe). Dijalankan tanpa
+                      tools, tanpa MCP/plugin/hook, dan tanpa menyimpan sesi, jadi
+                      isi recon (data milik target) tidak bisa memicu aksi apa pun.
+                      RECON_AI_MODEL: alias (sonnet/opus/haiku/fable) atau nama penuh
+                      RECON_CLAUDE_EFFORT     (opsional: low/medium/high/xhigh/max)
+                      RECON_CLAUDE_MAX_BUDGET (opsional, batas USD per panggilan)
 
 Override via env:
-  RECON_AI_MODEL      (default: gemini-2.5-flash untuk provider gemini)
-  RECON_AI_TIMEOUT    (default: 120 detik)
+  RECON_AI_MODEL      (default: gemini-2.5-flash untuk gemini, claude-sonnet-5 untuk claude)
+  RECON_AI_TIMEOUT    (default: 120 detik, 300 untuk claude)
   RECON_AI_MAX_CHARS  (default: 100000, batas konteks report yang dikirim)
   RECON_AI_MAX_TOKENS (default: 4096)
 
@@ -32,6 +43,9 @@ import os
 import re
 import ssl
 import json
+import shutil
+import tempfile
+import subprocess
 import urllib.request
 import urllib.error
 import urllib.parse
@@ -45,9 +59,10 @@ from core.scope import Scope
 _PROVIDER   = os.environ.get("RECON_AI_PROVIDER", "gemini").strip().lower()
 _API_BASE   = "https://generativelanguage.googleapis.com/v1beta/models"
 _BASE_URL   = os.environ.get("RECON_AI_BASE_URL", "").rstrip("/")   # untuk provider openai-compatible
-_MODEL      = os.environ.get("RECON_AI_MODEL",
-                             "gemini-2.5-flash" if _PROVIDER == "gemini" else "")
-_TIMEOUT    = int(os.environ.get("RECON_AI_TIMEOUT", "120"))
+_DEFAULT_MODEL = {"gemini": "gemini-2.5-flash", "claude": "claude-sonnet-5"}
+_MODEL      = os.environ.get("RECON_AI_MODEL", _DEFAULT_MODEL.get(_PROVIDER, ""))
+_TIMEOUT    = int(os.environ.get("RECON_AI_TIMEOUT",
+                                 "300" if _PROVIDER == "claude" else "120"))
 _MAX_CHARS  = int(os.environ.get("RECON_AI_MAX_CHARS", "100000"))
 _MAX_TOKENS = int(os.environ.get("RECON_AI_MAX_TOKENS", "4096"))
 
@@ -70,8 +85,11 @@ def _ssl_context() -> ssl.SSLContext:
 
 
 def _is_local_endpoint() -> bool:
-    # Parse hostname; jangan substring-match. https://localhost.attacker.example
-    # bukan endpoint lokal meski mengandung token "localhost".
+    # Claude Code selalu ke cloud Anthropic, apa pun isi RECON_AI_BASE_URL.
+    if _PROVIDER == "claude":
+        return False
+    # Hostname hasil parse dibandingkan utuh: https://localhost.attacker.example
+    # memuat token "localhost" tapi host-nya domain luar.
     try:
         host = (urllib.parse.urlparse(_BASE_URL).hostname or "").lower()
     except ValueError:
@@ -114,7 +132,10 @@ def _privacy_notice():
     if _privacy_warned or _QUIET_PRIV or _is_local_endpoint():
         return
     _privacy_warned = True
-    warn(f"isi recon dikirim ke AI cloud: {_BASE_URL or 'Google AI Studio'}")
+    if _PROVIDER == "claude":
+        warn("isi recon dikirim ke AI cloud: Anthropic (Claude Code, akun claude.ai yang login)")
+    else:
+        warn(f"isi recon dikirim ke AI cloud: {_BASE_URL or 'Google AI Studio'}")
     if _PROVIDER == "gemini":
         warn("Gemini tier gratis: data bisa dipakai Google untuk pengembangan produk & direview manusia")
     if "openrouter.ai" in _BASE_URL:
@@ -139,11 +160,157 @@ def _ungrounded_hosts(answer: str, source: str, target: str) -> list[str]:
     return sorted(found)
 
 
+def out_of_scope_hosts(text: str, scope, target: str) -> list[str]:
+    """Host yang disebut AI, masih satu domain terdaftar dengan target, tapi di
+    luar scope (dikecualikan, atau tidak ada di daftar in-scope).
+
+    Dibatasi ke domain target supaya nama file (app.js) dan layanan umum yang
+    wajar disebut dalam saran tidak ikut ditandai.
+    """
+    from core import guard
+    from core.scope import registrable
+    root = registrable(_clean_target(target or ""))
+    if not root or not text:
+        return []
+    found = set()
+    for m in re.finditer(r"\b(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+[a-z]{2,}\b", text.lower()):
+        host = m.group(0)
+        if (host == root or host.endswith("." + root)) \
+                and not guard.host_in_scope(scope, host, target)[0]:
+            found.add(host)
+    return sorted(found)
+
+
+def scope_note(text: str, scope, target: str) -> str:
+    """Peringatan untuk ditempel di bawah jawaban AI, atau string kosong."""
+    hosts = out_of_scope_hosts(text, scope, target)
+    if not hosts:
+        return ""
+    return ("[!] host berikut disebut AI tapi di luar scope, jangan dites: "
+            + ", ".join(hosts))
+
+
 def provider_name() -> str:
     return _PROVIDER
 
 
+def provider_label() -> str:
+    """Nama provider + model untuk pesan ke user."""
+    name = {"gemini": "Gemini", "claude": "Claude Code"}.get(_PROVIDER, "LLM")
+    return f"{name} ({_MODEL})" if _MODEL else name
+
+
+# ── Claude Code CLI ──────────────────────────────────────────────────
+
+def claude_path() -> str | None:
+    """Lokasi claude.exe: RECON_CLAUDE_PATH, lalu PATH, lalu ~/.local/bin."""
+    env = os.environ.get("RECON_CLAUDE_PATH", "").strip().strip("'\"")
+    if env:
+        return env if os.path.isfile(env) else None
+    found = shutil.which("claude")
+    if found:
+        return found
+    exe = "claude.exe" if os.name == "nt" else "claude"
+    fallback = os.path.join(os.path.expanduser("~"), ".local", "bin", exe)
+    return fallback if os.path.isfile(fallback) else None
+
+
+def _claude_run(args: list[str], stdin: str | None, timeout: int) -> subprocess.CompletedProcess:
+    # cwd di folder temp supaya CLAUDE.md / .claude/ milik folder kerja tidak ikut
+    # terbaca. CREATE_NO_WINDOW agar tidak muncul jendela console di Windows.
+    flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+    return subprocess.run(
+        args, input=stdin, capture_output=True, text=True, encoding="utf-8",
+        errors="replace", timeout=timeout, cwd=tempfile.gettempdir(), creationflags=flags,
+    )
+
+
+def _claude_auth() -> tuple[bool, str]:
+    """Cek claude.exe ada & sudah login. Return (ok, pesan_error)."""
+    exe = claude_path()
+    if not exe:
+        return False, "claude.exe tidak ditemukan (set RECON_CLAUDE_PATH)"
+    try:
+        p = _claude_run([exe, "auth", "status"], None, 30)
+    except Exception as e:
+        return False, f"gagal menjalankan {exe}: {e}"
+    try:
+        st = json.loads(p.stdout)
+    except Exception:
+        st = {}
+    if p.returncode != 0 or not st.get("loggedIn"):
+        return False, "Claude Code belum login, jalankan: claude auth login"
+    return True, ""
+
+
+def _call_claude(system: str, user: str, silent: bool = False) -> str | None:
+    """Provider Claude Code: `claude -p` non-interaktif, prompt lewat stdin.
+
+    Tools dimatikan (--tools ""), MCP/plugin/hook/CLAUDE.md tidak dimuat
+    (--safe-mode, --strict-mcp-config), dan sesi tidak disimpan. Laporan recon
+    berisi teks dari target, jadi model tidak boleh punya alat untuk bertindak.
+    """
+    exe = claude_path()
+    if not exe:
+        warn("claude.exe tidak ditemukan, fitur AI dilewati (set RECON_CLAUDE_PATH di .env)")
+        return None
+
+    _privacy_notice()
+    user = redact(user)
+
+    args = [
+        exe, "-p",
+        "--output-format", "json",
+        "--system-prompt", system,
+        "--tools", "",
+        "--strict-mcp-config",
+        "--safe-mode",
+        "--disable-slash-commands",
+        "--no-session-persistence",
+    ]
+    if _MODEL:
+        args += ["--model", _MODEL]
+    effort = os.environ.get("RECON_CLAUDE_EFFORT", "").strip()
+    if effort:
+        args += ["--effort", effort]
+    budget = os.environ.get("RECON_CLAUDE_MAX_BUDGET", "").strip()
+    if budget:
+        args += ["--max-budget-usd", budget]
+
+    # Prompt dikirim lewat stdin: laporan bisa 100k karakter, melebihi batas
+    # command line Windows (~32k).
+    try:
+        p = _claude_run(args, user, _TIMEOUT)
+    except subprocess.TimeoutExpired:
+        err(f"Claude Code timeout setelah {_TIMEOUT} detik (naikkan RECON_AI_TIMEOUT)")
+        return None
+    except Exception as e:
+        err(f"Claude Code gagal dijalankan: {e}")
+        return None
+
+    try:
+        payload = json.loads(p.stdout)
+    except Exception:
+        msg = (p.stderr or p.stdout or "").strip()
+        err(f"Claude Code error (rc={p.returncode}): {msg[:200]}")
+        return None
+
+    text = str(payload.get("result") or "").strip()
+    if payload.get("is_error") or payload.get("subtype") != "success" or not text:
+        detail = (text or (p.stderr or "").strip() or payload.get("subtype") or "respon kosong")
+        status = payload.get("api_error_status")
+        if status == 429 or "rate" in str(detail).lower() or "limit" in str(detail).lower():
+            if not silent:
+                err(f"Claude Code: batas pemakaian tercapai, coba lagi nanti. {str(detail)[:150]}")
+        else:
+            err(f"Claude Code error: {str(detail)[:200]}")
+        return None
+    return text
+
+
 def available() -> bool:
+    if _PROVIDER == "claude":
+        return claude_path() is not None
     if _PROVIDER == "gemini":
         return bool(_api_key())
     if not _BASE_URL:
@@ -154,6 +321,8 @@ def available() -> bool:
 
 def ping() -> tuple[bool, str]:
     """Validasi key/koneksi dengan request minimal. Return (ok, pesan_error)."""
+    if _PROVIDER == "claude":
+        return _claude_auth()
     key = _api_key() or ""
     try:
         if _PROVIDER == "gemini":
@@ -325,7 +494,9 @@ def _call_openai(system: str, user: str, silent: bool = False) -> str | None:
 
 
 def _call_llm(system: str, user: str, silent: bool = False) -> str | None:
-    """Dispatcher LLM sesuai RECON_AI_PROVIDER (gemini | openai)."""
+    """Dispatcher LLM sesuai RECON_AI_PROVIDER (gemini | openai | claude)."""
+    if _PROVIDER == "claude":
+        return _call_claude(system, user, silent=silent)
     if _PROVIDER == "openai":
         return _call_openai(system, user, silent=silent)
     return _call_gemini(system, user, silent=silent)
@@ -388,7 +559,7 @@ def suggest_nuclei_tags(context: str) -> list[str]:
     return [str(t).strip().lower() for t in arr if isinstance(t, (str,)) and str(t).strip()][:8]
 
 
-def interpret_nuclei(target: str, results_text: str) -> str | None:
+def interpret_nuclei(target: str, results_text: str, scope=None) -> str | None:
     """Minta AI menafsirkan output nuclei hasil verifikasi. None bila tak tersedia."""
     if not available() or not results_text.strip():
         return None
@@ -400,16 +571,20 @@ def interpret_nuclei(target: str, results_text: str) -> str | None:
         warn(f"tafsir AI menyebut host di luar output nuclei: {', '.join(ghosts)}")
         answer += ("\n\n[!] host berikut disebut AI tapi tidak ada di output nuclei, "
                    f"abaikan sebagai klaim: {', '.join(ghosts)}\n")
+    note = scope_note(answer, scope, target)
+    if note:
+        warn(note)
+        answer += f"\n\n{note}\n"
     return answer
 
 
-def attack_suggestions(target: str, target_dir: str):
+def attack_suggestions(target: str, target_dir: str, scope=None):
     report = _load_report(target_dir)
     if not report:
         warn("report tidak ditemukan, saran serangan AI dilewati")
         return
 
-    info(f"meminta saran serangan dari Gemini ({_MODEL})...")
+    info(f"meminta saran serangan dari {provider_label()}...")
     answer = _call_llm(_SYS_ATTACK, f"Target: {target}\n\n=== laporan recon ===\n{report}")
     if not answer:
         return
@@ -419,11 +594,15 @@ def attack_suggestions(target: str, target_dir: str):
         warn(f"saran AI menyebut host yang tidak ada di laporan: {', '.join(ghosts)}")
         answer += ("\n\n[!] host berikut disebut AI tapi tidak ada di laporan recon, "
                    f"jangan ditindak tanpa verifikasi: {', '.join(ghosts)}\n")
+    note = scope_note(answer, scope, target)
+    if note:
+        warn(note)
+        answer += f"\n\n{note}\n"
 
     out = os.path.join(target_dir, "report", "ai_attack_suggestions.md")
     with open(out, "w", encoding="utf-8") as f:
         f.write(f"# AI Attack Suggestions, {target}\n\n")
-        f.write(f"*Dihasilkan {datetime.now():%Y-%m-%d %H:%M} via Gemini ({_MODEL}). "
+        f.write(f"*Dihasilkan {datetime.now():%Y-%m-%d %H:%M} via {provider_label()}. "
                 f"Wajib verifikasi manual sebelum eksploitasi.*\n\n")
         f.write(answer + "\n")
 
@@ -551,7 +730,7 @@ def _execute_run(target, fases, scope, output_dir):
 
     from core.runner import run_target
     try:
-        ran_dir = run_target(target=target, output_dir=output_dir, fases=fases)
+        ran_dir = run_target(target=target, output_dir=output_dir, fases=fases, scope=scope)
     except KeyboardInterrupt:
         console.print()
         warn("recon dihentikan (Ctrl+C)")
@@ -705,5 +884,8 @@ def chat_session(output_dir: str):
         # ── answer / chat ────────────────────────────────────────
         else:
             console.print(f"[bold green][AI][/bold green] {escape(msg or raw)}")
+            note = scope_note(msg or raw, scope, cur_target or "")
+            if note:
+                console.print(f"[bold yellow]{escape(note)}[/bold yellow]")
 
         history += [f"USER: {user}", f"AI: {json.dumps(intent, ensure_ascii=False)[:400]}"]

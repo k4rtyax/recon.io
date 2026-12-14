@@ -10,7 +10,6 @@ from rich.markup import escape
 from rich.theme import Theme
 from rich.panel import Panel
 from rich.text import Text
-from config import TOOLS
 
 # Windows: stdout yang dialihkan (pipe/file) memakai codepage lokal (cp1252),
 # banner dan simbol unicode bisa memicu UnicodeEncodeError. Paksa UTF-8.
@@ -90,7 +89,7 @@ def finding(kind: str, severity: str, detail: str, cli: str | None = None, quiet
     """Laporkan temuan (secret, takeover, bucket terbuka, dll).
 
     Di TUI masuk ke panel temuan. Di CLI dicetak sebagai warn(cli or detail),
-    kecuali quiet_cli, supaya output CLI yang lama tidak berubah.
+    kecuali quiet_cli.
     """
     if _sink:
         _sink("finding", detail, {"kind": kind, "severity": severity.upper(), "detail": detail})
@@ -277,13 +276,16 @@ _url_cache: dict[str, str] = {}
 
 
 def get_working_url(target: str, timeout: int = 5) -> str:
-    """Cek apakah target mendukung HTTPS, jika gagal gunakan HTTP. Hasil di-cache."""
+    """Cek apakah target mendukung HTTPS, jika gagal gunakan HTTP. Hasil di-cache.
+
+    Request-nya lewat guard (scope + kebijakan). Bila guard menolak, hasilnya
+    tidak di-cache supaya run berikutnya dengan kebijakan lain mengecek ulang.
+    """
     if target in _url_cache:
         return _url_cache[target]
-    code, stdout, _ = run(
-        [TOOLS["curl"], "-sI", "-L", "--max-time", str(timeout), f"https://{target}"],
-        timeout=timeout + 2,
-    )
-    result = f"https://{target}" if code == 0 and stdout.strip() else f"http://{target}"
-    _url_cache[target] = result
+    from core import guard   # impor di sini: guard mengimpor modul ini
+    g = guard.current()
+    result = g.working_url(target, timeout)
+    if g.check("curl", target)[0]:
+        _url_cache[target] = result
     return result

@@ -11,11 +11,13 @@ import json
 import base64
 import urllib.request
 from urllib.parse import urljoin
-from core.utils import info, warn, run as exec_cmd, tool_available, get_working_url
+from core import guard
+from core.utils import info, warn, tool_available, get_working_url
 from config import DEFAULT_USER_AGENT, TIMEOUTS, TOOLS
 
 
 def run(target: str, target_dir: str):
+    g = guard.current()
     out = os.path.join(target_dir, "fingerprint")
     url = get_working_url(target)
     t = TIMEOUTS["fingerprint"]
@@ -23,13 +25,14 @@ def run(target: str, target_dir: str):
     # ── httpx (technology detect) ─────────────────────────────────
     if tool_available(TOOLS["httpx"]):
         httpx_json = os.path.join(out, "httpx_tech.json")
-        exec_cmd(
+        g.run_tool(
+            "httpx",
             [
                 TOOLS["httpx"], "-u", target,
                 "-silent", "-tech-detect", "-json",
                 "-o", httpx_json
             ],
-            timeout=t,
+            hosts=[target], timeout=t,
         )
         tech_file = os.path.join(out, "tech_stack.txt")
         _parse_httpx_tech(httpx_json, tech_file)
@@ -40,7 +43,7 @@ def run(target: str, target_dir: str):
     # ── wafw00f ──────────────────────────────────────────────────
     if tool_available(TOOLS["wafw00f"]):
         waf_out = os.path.join(out, "waf.txt")
-        code, stdout, _ = exec_cmd([TOOLS["wafw00f"], url], timeout=t)
+        code, stdout, _ = g.run_tool("wafw00f", [TOOLS["wafw00f"], url], hosts=[url], timeout=t)
         with open(waf_out, "w", encoding="utf-8") as f:
             f.write(stdout)
         info("wafw00f selesai")
@@ -49,11 +52,8 @@ def run(target: str, target_dir: str):
 
     # ── headers via curl ─────────────────────────────────────────
     hdr_out = os.path.join(out, "headers.txt")
-    code, stdout, _ = exec_cmd(
-        [TOOLS["curl"], "-sI", "-L", "-A", DEFAULT_USER_AGENT,
-         "--max-time", "15", url],
-        timeout=t,
-    )
+    # redirect diikuti per hop dan dicek scope (pengganti curl -L)
+    code, stdout = g.curl_head(url, max_time=15, timeout=t, note="headers")
     with open(hdr_out, "w", encoding="utf-8") as f:
         f.write(stdout)
     info("headers grab selesai")
@@ -73,7 +73,8 @@ def _ssl_ctx():
 def _fetch(url: str, timeout: int = 15) -> bytes | None:
     req = urllib.request.Request(url, headers={"User-Agent": DEFAULT_USER_AGENT})
     try:
-        with urllib.request.urlopen(req, timeout=timeout, context=_ssl_ctx()) as resp:
+        # favicon di host luar scope (CDN) ditolak guard dan dilewati
+        with guard.current().urlopen("http", req, timeout=timeout, context=_ssl_ctx()) as resp:
             return resp.read()
     except Exception:
         return None
